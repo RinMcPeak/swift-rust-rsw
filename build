@@ -83,7 +83,9 @@ parser. What can cross:
     structs      declared in Rust with pub fields, returned to Swift
 """
 
+import ctypes
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -226,13 +228,14 @@ def slice_path(combined_file, language):
 def slice_text(combined_file, language, lines):
     """
     Swift is told where its lines really live, so its diagnostics name the
-    .swrs file directly. Rust has no such directive; its slice keeps the line
-    numbers and the file name is restored in cargo's output instead.
+    .swrs file directly. The directive takes the place of line 1, which is
+    never Swift code (it is a comment, a blank or a marker), so every later
+    line keeps its number. Rust has no such directive; its slice keeps the
+    line numbers and the file name is restored in cargo's output instead.
     """
-    body = "\n".join(lines) + "\n"
     if language == "swift":
-        return f'#sourceLocation(file: "{combined_file}", line: 1)\n{body}'
-    return body
+        lines = [f'#sourceLocation(file: "{combined_file}", line: 2)'] + lines[1:]
+    return "\n".join(lines) + "\n"
 
 
 def write_if_changed(file, text):
@@ -595,8 +598,8 @@ C_STRING_FUNCTIONS = [
 def c_method_table_for(protocol, boundary):
     """A borrowed Swift value behind a protocol: where it is, plus one C function per method."""
     methods = "".join(
-        f"    {c_type(method.returns, boundary)} (*{snake_case(method.name)})"
-        f"({c_method_parameters(method, boundary)});\n"
+        f"    {c_return_of(method.returns, boundary)} (*{snake_case(method.name)})"
+        f"({c_parameters_of(method, boundary, leading=['const void *instance'])});\n"
         for method in protocol.methods
     )
     return (
@@ -607,21 +610,61 @@ def c_method_table_for(protocol, boundary):
     )
 
 
-def c_method_parameters(method, boundary):
-    parameters = [f"{c_type(p.type, boundary)} {snake_case(p.name)}" for p in method.parameters]
-    return ", ".join(["const void *instance"] + parameters)
-
-
 def c_struct_named(name, fields, boundary):
     members = "".join(f"    {c_type(field.type, boundary)} {field.name};\n" for field in fields)
     return f"typedef struct {{\n{members}}} {name};"
 
 
 def c_declaration_of(function, boundary):
-    parameters = ", ".join(
-        f"{c_type(p.type, boundary)} {p.name}" for p in function.parameters
-    ) or "void"
-    return f"{c_type(function.returns, boundary)} {symbol_for(function)}({parameters});"
+    parameters = c_parameters_of(function, boundary) or "void"
+    return f"{c_return_of(function.returns, boundary)} {symbol_for(function)}({parameters});"
+
+
+# ---------------------------------------------------------------------------
+# Shared structs cross by address: a parameter as a pointer to the caller's
+# value, a result through a pointer to where the caller wants it.
+#
+# Passing them by value would be just as correct, but swiftc and rustc describe
+# a small struct argument to LLVM in different ways, and LLVM will not inline a
+# call whose two ends disagree. Pointers look the same from both sides, so the
+# merged build can inline the call, after which the pointers themselves are
+# optimized away.
+# ---------------------------------------------------------------------------
+
+def c_return_of(type_name, boundary):
+    return "void" if is_shared(type_name, boundary) else c_type(type_name, boundary)
+
+
+def c_parameters_of(callable_item, boundary, leading=()):
+    listed = list(leading)
+    if is_shared(callable_item.returns, boundary):
+        listed.append(f"{callable_item.returns} *interop_result")
+    for parameter in callable_item.parameters:
+        name = snake_case(parameter.name)
+        if is_shared(parameter.type, boundary):
+            listed.append(f"const {parameter.type} *{name}")
+        else:
+            listed.append(f"{c_type(parameter.type, boundary)} {name}")
+    return ", ".join(listed)
+
+
+def rust_return_of(type_name, boundary):
+    if is_shared(type_name, boundary):
+        return ""
+    return rust_arrow(rust_type_at_boundary(type_name, boundary))
+
+
+def rust_parameters_of(callable_item, boundary, leading=()):
+    listed = list(leading)
+    if is_shared(callable_item.returns, boundary):
+        listed.append(f"interop_result: *mut {callable_item.returns}")
+    for parameter in callable_item.parameters:
+        name = snake_case(parameter.name)
+        if is_shared(parameter.type, boundary):
+            listed.append(f"{name}: *const {parameter.type}")
+        else:
+            listed.append(f"{name}: {rust_type_at_boundary(parameter.type, boundary)}")
+    return ", ".join(listed)
 
 
 # ===========================================================================
@@ -640,7 +683,7 @@ def rust_glue_for(boundary):
     sections = [
         f"// {BANNER}",
         "#![allow(dead_code)]",
-        "use std::ffi::c_void;\nuse std::mem::ManuallyDrop;",
+        "use std::ffi::c_void;\nuse std::mem::{ManuallyDrop, MaybeUninit};",
     ]
     sections += [rust_shared_struct_for(struct) for struct in boundary.shared]
     sections += [rust_mirror_of(enum) for enum in boundary.enums]
@@ -698,8 +741,9 @@ def rust_trait_for(protocol, boundary):
         for m in protocol.methods
     )
     table = "".join(
-        f'    {snake_case(m.name)}: extern "C" fn({rust_method_table_types(m, boundary)})'
-        f"{rust_arrow(rust_type_at_boundary(m.returns, boundary))},\n"
+        f'    {snake_case(m.name)}: extern "C" fn('
+        f"{rust_parameters_of(m, boundary, leading=['instance: *const c_void'])})"
+        f"{rust_return_of(m.returns, boundary)},\n"
         for m in protocol.methods
     )
     calls = "".join(rust_call_into_swift(m, boundary) for m in protocol.methods)
@@ -721,31 +765,38 @@ def rust_method_parameters(method):
     return ", ".join(["&self"] + parameters)
 
 
-def rust_method_table_types(method, boundary):
-    types = [rust_type_at_boundary(p.type, boundary) for p in method.parameters]
-    return ", ".join(["*const c_void"] + types)
-
-
 def rust_arrow(type_name):
     return "" if type_name == "()" else f" -> {type_name}"
 
 
 def rust_call_into_swift(method, boundary):
     name = snake_case(method.name)
-    arguments = ", ".join(
-        ["self.interop_instance"]
-        + [rust_value_leaving(snake_case(p.name), p.type, boundary) for p in method.parameters]
-    )
-    call = f"(self.{name})({arguments})"
-    if method.returns == "String":
-        call = f"{call}.into_string()"
+    answer_by_address = is_shared(method.returns, boundary)
+    arguments = ["self.interop_instance"]
+    if answer_by_address:
+        arguments.append("answer.as_mut_ptr()")
+    arguments += [rust_argument_for_swift(p, boundary) for p in method.parameters]
+    call = f"(self.{name})({', '.join(arguments)})"
+    if answer_by_address:
+        body = (
+            f"        let mut answer = MaybeUninit::<{method.returns}>::uninit();\n"
+            f"        {call};\n"
+            "        unsafe { answer.assume_init() }\n"
+        )
+    elif method.returns == "String":
+        body = f"        {call}.into_string()\n"
     elif is_enum(method.returns, boundary):
-        call = f"{method.returns}::from_interop({call})"
-    return (
-        f"    fn {name}({rust_method_parameters(method)}){rust_arrow(method.returns)} {{\n"
-        f"        {call}\n"
-        "    }\n"
-    )
+        body = f"        {method.returns}::from_interop({call})\n"
+    else:
+        body = f"        {call}\n"
+    return f"    fn {name}({rust_method_parameters(method)}){rust_arrow(method.returns)} {{\n{body}    }}\n"
+
+
+def rust_argument_for_swift(parameter, boundary):
+    name = snake_case(parameter.name)
+    if is_shared(parameter.type, boundary):
+        return f"&{name}"
+    return rust_value_leaving(name, parameter.type, boundary)
 
 
 def rust_struct_carrier_for(struct, boundary):
@@ -788,23 +839,24 @@ def rust_value_arriving(parameter, boundary):
         return f"&{parameter.name}"
     if parameter.type == "&str":
         return f"unsafe {{ {parameter.name}.as_str() }}"
+    if is_shared(parameter.type, boundary):
+        return f"unsafe {{ *{parameter.name} }}"
     return parameter.name
 
 
 def rust_shim_for(function, boundary):
-    parameters = ", ".join(
-        f"{p.name}: {rust_type_at_boundary(p.type, boundary)}" for p in function.parameters
-    )
     arguments = ", ".join(rust_value_arriving(p, boundary) for p in function.parameters)
     call = f"crate::{function.module}::{function.name}({arguments})"
     if function.returns == "()":
         body = f"{call};"
+    elif is_shared(function.returns, boundary):
+        body = f"let result = {call};\n    unsafe {{ interop_result.write(result) }}"
     else:
         body = rust_value_leaving(call, function.returns, boundary)
-    returns = rust_arrow(rust_type_at_boundary(function.returns, boundary))
     return (
         "#[no_mangle]\n"
-        f'pub extern "C" fn {symbol_for(function)}({parameters}){returns} {{\n'
+        f'pub extern "C" fn {symbol_for(function)}({rust_parameters_of(function, boundary)})'
+        f"{rust_return_of(function.returns, boundary)} {{\n"
         f"    {body}\n"
         "}"
     )
@@ -945,19 +997,28 @@ def swift_handle_for(protocol, boundary):
 
 
 def swift_answer_for(method, protocol_name, boundary):
-    """The closure Rust calls for one protocol method: find the value, call it, convert the answer."""
-    received = ", ".join(["instance"] + [p.name for p in method.parameters])
+    """The closure Rust calls for one protocol method: find the value, call it, hand back the answer."""
+    answer_by_address = is_shared(method.returns, boundary)
+    received = ["instance"] + (["interopResult"] if answer_by_address else []) + [p.name for p in method.parameters]
     arguments = ", ".join(
-        (f"{p.label}: " if p.label else "") + swift_value_arriving(p.name, p.type, boundary)
+        (f"{p.label}: " if p.label else "") + swift_method_argument(p, boundary)
         for p in method.parameters
     )
     value = f"instance!.assumingMemoryBound(to: (any {protocol_name}).self).pointee"
     answer = f"{value}.{method.name}({arguments})"
-    if method.returns == "String":
+    if answer_by_address:
+        answer = f"interopResult!.pointee = {answer}"
+    elif method.returns == "String":
         answer = f"rustString(copying: {answer})"
     elif is_enum(method.returns, boundary):
         answer = f"{answer}.interopRaw"
-    return f"{{ {received} in {answer} }}"
+    return f"{{ {', '.join(received)} in {answer} }}"
+
+
+def swift_method_argument(parameter, boundary):
+    if is_shared(parameter.type, boundary):
+        return f"{parameter.name}!.pointee"
+    return swift_value_arriving(parameter.name, parameter.type, boundary)
 
 
 def swift_mirror_of(struct, boundary):
@@ -1000,39 +1061,53 @@ def swift_value_leaving(parameter, boundary):
         return f"interopHandle(at: {name}Pointer)"
     if parameter.type == "&str":
         return f"interopText({name}Bytes)"
+    if is_shared(parameter.type, boundary):
+        return f"{name}Pointer"
     return name
 
 
 def swift_wrapper_for(function, boundary):
+    result_by_address = is_shared(function.returns, boundary)
     parameters = ", ".join(
         f"{'_ ' if index == 0 else ''}{lower_camel(p.name)}: {swift_type(p.type, boundary)}"
         for index, p in enumerate(function.parameters)
     )
-    arguments = ", ".join(swift_value_leaving(p, boundary) for p in function.parameters)
-    call = swift_value_arriving(f"{symbol_for(function)}({arguments})", function.returns, boundary)
-    returns = "" if function.returns == "()" else f" -> {swift_type(function.returns, boundary)}"
-    keyword = "" if function.returns == "()" else "return "
-    mutable_copies = "".join(
-        f"    var {lower_camel(p.name)} = {lower_camel(p.name)}\n"
-        for p in function.parameters if p.type == "&str"
+    arguments = ["&interopResult"] if result_by_address else []
+    arguments += [swift_value_leaving(p, boundary) for p in function.parameters]
+    call = swift_value_arriving(
+        f"{symbol_for(function)}({', '.join(arguments)})",
+        "()" if result_by_address else function.returns,
+        boundary,
     )
-    body = swift_lending_scopes_around(call, function.parameters, depth=1)
+    returns = "" if function.returns == "()" else f" -> {swift_type(function.returns, boundary)}"
+    lines = [
+        f"    var {lower_camel(p.name)} = {lower_camel(p.name)}"
+        for p in function.parameters if p.type == "&str"
+    ]
+    body = swift_lending_scopes_around(call, function.parameters, boundary, depth=1)
+    if result_by_address:
+        lines += [f"    var interopResult = {function.returns}()", f"    {body}", "    return interopResult"]
+    elif function.returns == "()":
+        lines.append(f"    {body}")
+    else:
+        lines.append(f"    return {body}")
     return (
         f"/// Implemented in Rust: `{function.module}::{function.name}`.\n"
         f"func {lower_camel(function.name)}({parameters}){returns} {{\n"
-        f"{mutable_copies}"
-        f"    {keyword}{body}\n"
-        "}"
+        + "\n".join(lines) + "\n}"
     )
 
 
-def swift_lending_scopes_around(call, parameters, depth):
+def swift_lending_scopes_around(call, parameters, boundary, depth):
     """
     Wraps the call in one closure per parameter that is lent, not copied: a
-    protocol value lends its address, a string lends its UTF-8. Each closure
-    is a single expression, so the result passes straight back out.
+    protocol value or shared struct lends its address, a string its UTF-8. Each
+    closure is a single expression, so the result passes straight back out.
     """
-    lent = [p for p in parameters if is_protocol_reference(p.type) or p.type == "&str"]
+    lent = [
+        p for p in parameters
+        if is_protocol_reference(p.type) or is_shared(p.type, boundary) or p.type == "&str"
+    ]
     if not lent:
         return call
     first, rest = lent[0], lent[1:]
@@ -1041,7 +1116,7 @@ def swift_lending_scopes_around(call, parameters, depth):
         opening = f"{name}.withUTF8 {{ {name}Bytes in"
     else:
         opening = f"withUnsafePointer(to: {name}) {{ {name}Pointer in"
-    inner = swift_lending_scopes_around(call, rest, depth + 1)
+    inner = swift_lending_scopes_around(call, rest, boundary, depth + 1)
     indent = "    " * depth
     return f"{opening}\n{indent}    {inner}\n{indent}}}"
 
@@ -1124,6 +1199,7 @@ def compile_swift_and_link(merged):
         announce("swift", f"swiftc and link -> {relative(program_path(merged))}")
         run_tool([
             tool_named("swiftc"), *swift_inputs(), *rust_library_arguments(merged),
+            *room_for_longer_library_paths(),
             "-o", str(program_path(merged)),
         ])
 
@@ -1147,17 +1223,16 @@ def link_first_bitcode_that_works(candidates):
     the last one's errors are shown.
     """
     destination = relative(program_path(True))
-    announce("link", f"rust-lld merges both languages -> {destination}")
+    environment = environment_with_rust_lld()
+    announce("link", f"{linker_version()} merges both languages -> {destination}")
     command = [
         tool_named("swiftc"), str(SWIFT_BITCODE), *rust_library_arguments(True),
-        "-lto=llvm-thin", "-use-ld=lld", *linker_arguments(),
+        "-lto=llvm-thin", "-use-ld=lld", f"-ld-path={linker_path()}", *linker_arguments(),
         "-o", str(program_path(True)),
     ]
     for description, bitcode in candidates:
         SWIFT_BITCODE.write_bytes(bitcode)
-        result = subprocess.run(
-            command, cwd=PROJECT, env=environment_with_rust_lld(), stderr=subprocess.PIPE, text=True
-        )
+        result = subprocess.run(command, cwd=PROJECT, env=environment, stderr=subprocess.PIPE, text=True)
         if result.returncode == 0:
             sys.stderr.write(result.stderr)
             announce("link", description)
@@ -1174,7 +1249,7 @@ def linker_arguments():
         f"-import-instr-limit={CROSS_LANGUAGE_IMPORT_LIMIT}",
         f"-inline-threshold={CROSS_LANGUAGE_INLINE_THRESHOLD}",
     ]
-    arguments = ["-Xlinker", strip_unused]
+    arguments = ["-Xlinker", strip_unused, *room_for_longer_library_paths()]
     for option in llvm_options:
         arguments += ["-Xlinker", "-mllvm", "-Xlinker", option]
     return arguments
@@ -1312,11 +1387,26 @@ def bytes_from(bits):
     return bytes(int(bits[start:start + 8][::-1], 2) for start in range(0, len(bits), 8))
 
 
+def linker_path():
+    """
+    The linker is named by its full path. A Swift toolchain may ship an lld of
+    its own and would otherwise prefer it, and only rust-lld is new enough to
+    read the bitcode rustc writes.
+    """
+    return LINKER_FOLDER / ("ld.lld" if sys.platform.startswith("linux") else "ld64.lld")
+
+
+def linker_version():
+    reported = output_of([str(linker_path()), "--version"])
+    return reported.split("(")[0].strip() if reported else "rust-lld"
+
+
 def environment_with_rust_lld():
     """
-    `-use-ld=lld` makes the linker driver look on PATH for ld64.lld (macOS) or
-    ld.lld (Linux). rust-lld is that linker under another name, so it is linked
-    into a folder of its own under both names and that folder goes first on PATH.
+    lld decides which platform it links for from the name it is started under:
+    ld64.lld for macOS, ld.lld for Linux. rust-lld is that linker under another
+    name, so it is linked into a folder of its own under both names, and that
+    folder also goes first on PATH for drivers that look the linker up there.
     """
     LINKER_FOLDER.mkdir(parents=True, exist_ok=True)
     for name in ("ld64.lld", "ld.lld"):
@@ -1350,6 +1440,7 @@ def build(merged):
     regenerate_glue_if_signatures_changed(read_boundary())
     compile_rust(merged)
     compile_swift_and_link(merged)
+    point_at_toolchain_copies_of_libraries_macos_lacks(program_path(merged))
     report_glue_left_in(program_path(merged))
     announce("done", f"{time.time() - started:.1f}s")
 
@@ -1357,6 +1448,91 @@ def build(merged):
 def run_program(merged):
     announce("run", relative(program_path(merged)))
     subprocess.run([str(program_path(merged))])
+
+
+# ===========================================================================
+# Swift libraries that macOS does not carry
+# ===========================================================================
+
+# ---------------------------------------------------------------------------
+# A linked program looks for every Swift runtime library under /usr/lib/swift.
+# macOS carries most of them there, but not all: _Differentiation exists only
+# inside a toolchain from swift.org, so the program would stop at launch unless
+# DYLD_LIBRARY_PATH pointed at that toolchain.
+#
+# After linking, each reference to a library macOS lacks is rewritten to the
+# full path of the toolchain's copy. Libraries macOS does carry are left
+# alone, which keeps a single Swift runtime in the process.
+#
+# The path is that of the toolchain the program was built with. Building
+# again after switching toolchains writes the new one.
+# ---------------------------------------------------------------------------
+SYSTEM_SWIFT_LIBRARIES = "/usr/lib/swift/"
+
+
+def point_at_toolchain_copies_of_libraries_macos_lacks(program):
+    if sys.platform != "darwin":
+        return
+    lacking = [library for library in system_swift_libraries_used_by(program) if not macos_carries(library)]
+    if not lacking:
+        return
+    for library in lacking:
+        copy = toolchain_copy_of(library)
+        run_quietly(["install_name_tool", "-change", library, str(copy), str(program)])
+        announce("link", f"{Path(library).name} is loaded from {copy.parent}")
+    sign_again(program)
+
+
+def room_for_longer_library_paths():
+    """A toolchain path is longer than the /usr/lib/swift one it replaces, and must fit in the header."""
+    return ["-Xlinker", "-headerpad_max_install_names"] if sys.platform == "darwin" else []
+
+
+def system_swift_libraries_used_by(program):
+    listing = output_of(["otool", "-L", str(program)])
+    if listing is None:
+        raise BuildError("`otool` was not found, so the program's libraries could not be read.")
+    return re.findall(rf"^\s+({re.escape(SYSTEM_SWIFT_LIBRARIES)}\S+\.dylib)", listing, re.MULTILINE)
+
+
+def macos_carries(library):
+    """
+    System libraries live in the dyld cache and not on disk, so looking for the
+    file proves nothing. Asking dyld to load the library is the reliable test.
+    """
+    try:
+        ctypes.CDLL(library)
+    except OSError:
+        return False
+    return True
+
+
+def toolchain_copy_of(library):
+    name = Path(library).name
+    for folder in toolchain_library_folders():
+        if (folder / name).is_file():
+            return folder / name
+    raise BuildError(f"macOS does not carry {name}, and the Swift toolchain in use has no copy of it either.")
+
+
+def toolchain_library_folders():
+    """The folders swiftc reports for its runtime libraries, without the system one."""
+    target = json.loads(output_of([tool_named("swiftc"), "-print-target-info"]) or "{}")
+    folders = map(Path, target.get("paths", {}).get("runtimeLibraryPaths", []))
+    return [folder for folder in folders if not str(folder).startswith(SYSTEM_SWIFT_LIBRARIES.rstrip("/"))]
+
+
+def sign_again(program):
+    """Rewriting a library path invalidates the signature, and Apple silicon refuses to run an unsigned program."""
+    run_quietly(["codesign", "--force", "--sign", "-", str(program)])
+
+
+def run_quietly(command):
+    """For tools whose output only matters when they fail."""
+    result = subprocess.run(command, cwd=PROJECT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if result.returncode != 0:
+        sys.stderr.write(result.stdout)
+        raise BuildError(f"{Path(command[0]).name} failed; see its output above.")
 
 
 # ===========================================================================
@@ -1384,7 +1560,7 @@ def output_of(command):
     if not shutil.which(command[0]):
         return None
     result = subprocess.run(command, capture_output=True, text=True)
-    return result.stdout if result.returncode == 0 else None
+    return result.stdout if result.returncode == 0 and result.stdout else None
 
 
 # ===========================================================================

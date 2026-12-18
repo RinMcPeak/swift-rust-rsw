@@ -1,0 +1,127 @@
+// Descent: finding the lowest point of a bumpy curve, each language doing what
+// it is best at.
+//
+//   swift   height(_:) is written once, generically. Run on plain numbers it
+//           gives the height; run on dual numbers, which carry a slope along
+//           with every value, the same code gives the exact derivative too.
+//           Nobody writes the derivative by hand.
+//   rust    Many gradient descents run at once on scoped threads. The compiler
+//           proves the threads share the Swift value without a data race.
+//
+// A single descent only rolls into the nearest dip. The curve below has two,
+// so several descents start across the range and Rust keeps the deepest.
+//
+// The shared Sample is itself the dual number: Swift gives it arithmetic, and
+// the result crosses to Rust without conversion.
+
+--- shared
+
+struct Sample {
+    value: f64
+    slope: f64
+}
+
+struct Minimum {
+    x: f64
+    value: f64
+}
+
+--- swift
+
+// @interop
+protocol Objective {
+    func sample(at x: Double) -> Sample
+}
+
+protocol Arithmetic: ExpressibleByIntegerLiteral {
+    static func + (left: Self, right: Self) -> Self
+    static func - (left: Self, right: Self) -> Self
+    static func * (left: Self, right: Self) -> Self
+}
+
+extension Double: Arithmetic {}
+
+/*
+ Dual-number arithmetic. Each rule is the matching rule of calculus: slopes add
+ under addition, and multiplication follows the product rule.
+
+ The initializer is public because Sample, coming from the shared section, is a
+ public type and integer literals are a public protocol of the standard library.
+*/
+extension Sample: Arithmetic {
+    public init(integerLiteral constant: Int) {
+        self.init(value: Double(constant), slope: 0)
+    }
+
+    static func + (left: Sample, right: Sample) -> Sample {
+        return Sample(value: left.value + right.value, slope: left.slope + right.slope)
+    }
+
+    static func - (left: Sample, right: Sample) -> Sample {
+        return Sample(value: left.value - right.value, slope: left.slope - right.slope)
+    }
+
+    static func * (left: Sample, right: Sample) -> Sample {
+        return Sample(
+            value: left.value * right.value,
+            slope: left.slope * right.value + left.value * right.slope
+        )
+    }
+}
+
+func height<Number: Arithmetic>(_ x: Number) -> Number {
+    return x * x * x * x - 3 * x * x + x
+}
+
+struct Landscape: Objective {
+    func sample(at x: Double) -> Sample {
+        let movingAtUnitSpeed = Sample(value: x, slope: 1)
+        return height(movingAtUnitSpeed)
+    }
+}
+
+--- rust
+
+use crate::{Minimum, Objective};
+use std::thread;
+
+const STEP_SIZE: f64 = 0.01;
+const FLAT_ENOUGH: f64 = 1e-9;
+const STEP_LIMIT: usize = 100_000;
+
+// @interop
+pub fn lowest_point(objective: &dyn Objective, from: f64, to: f64, starts: i32) -> Minimum {
+    thread::scope(|scope| {
+        let descents: Vec<_> = starting_points(from, to, starts)
+            .map(|start| scope.spawn(move || descend(objective, start)))
+            .collect();
+
+        descents
+            .into_iter()
+            .map(|descent| descent.join().expect("a descent panicked"))
+            .min_by(|one, other| one.value.total_cmp(&other.value))
+            .expect("at least one starting point")
+    })
+}
+
+// @interop
+pub fn describe(minimum: Minimum) -> String {
+    format!("x = {:.4}, height = {:.4}", minimum.x, minimum.value)
+}
+
+fn starting_points(from: f64, to: f64, starts: i32) -> impl Iterator<Item = f64> {
+    let gaps = (starts - 1).max(1) as f64;
+    (0..starts.max(1)).map(move |index| from + (to - from) * index as f64 / gaps)
+}
+
+fn descend(objective: &dyn Objective, start: f64) -> Minimum {
+    let mut x = start;
+    for _ in 0..STEP_LIMIT {
+        let here = objective.sample(x);
+        if here.slope.abs() < FLAT_ENOUGH {
+            break;
+        }
+        x -= STEP_SIZE * here.slope;
+    }
+    Minimum { x, value: objective.sample(x).value }
+}

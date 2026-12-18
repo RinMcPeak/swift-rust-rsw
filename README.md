@@ -59,6 +59,7 @@ top-level Swift statements belong in `main.swift` or `main.swrs`.
     src/shapes.swrs     a shared struct, a Swift protocol, a Rust struct and functions
     src/descent.swrs    Swift's compiler-made gradient driving Rust's parallel search
     two-file-version/   the earlier form of the examples, as separate .swift and .rs files
+    extras/             a variant of the descent example that builds with Xcode's toolchain alone
     generated/          the glue, rewritten when a signature changes
     .build/             slices, compiler output and the linked programs
 
@@ -73,6 +74,10 @@ top-level Swift statements belong in `main.swift` or `main.swrs`.
                        method, or a Rust struct field
     Rust pub struct    // @interop, returned to Swift        converted field by field
     Rust pub fn        // @interop                           callable from Swift
+
+Shared structs are handed over by address rather than by value. swiftc and
+rustc describe a small struct argument to LLVM differently, which would stop the
+merged build from inlining the call; an address looks the same from both sides.
 
 The one copy for a String cannot be removed: a Swift String must own its storage,
 and so must a Rust one. A Rust function that only reads text should take `&str`.
@@ -96,7 +101,9 @@ natively. It is generated when you build, never edited, and kept in `generated/`
 
 With `--merged`, swiftc and rustc both stop at LLVM bitcode, and rust-lld
 (shipped inside the Rust toolchain) optimizes the two as one program, inlines
-across the boundary and strips the shims that are no longer called. The result
+across the boundary and strips the shims that are no longer called. The build
+names rust-lld by its full path, because a Swift toolchain may carry an older
+lld of its own that cannot read the bitcode rustc writes. The result
 is `.build/interop_demo-merged`. Every build ends with a count of what is left:
 
     [ glue] left in the binary: 0 shim functions, 0 calls to them
@@ -123,12 +130,21 @@ may be and still be folded into its Swift caller.
 ## The descent example
 
 `src/descent.swrs` finds the lowest point of `x⁴ − 3x² + x`, a curve with two
-dips. Swift marks the function `@differentiable`, so the compiler produces its
-exact derivative. Rust runs eight gradient descents at once on scoped threads,
-each asking Swift for the height and slope where it stands, and keeps the
-deepest result. It needs the `_Differentiation` module of the Swift toolchain;
-if swiftc reports that module missing, remove `src/descent.swrs` and the last
-two lines of `src/main.swift`.
+dips. Swift marks the function `@differentiable`, so the compiler itself
+produces its exact derivative. Rust runs eight gradient descents at once on
+scoped threads, each asking Swift for the height and slope where it stands, and
+keeps the deepest result.
+
+This needs the `_Differentiation` module, which a toolchain from swift.org
+includes and Xcode's own does not. macOS does not carry the module's runtime
+library either, so after linking the build points the program at the
+toolchain's copy. The program then runs as it is, with no `DYLD_LIBRARY_PATH`
+to set; build again after switching Swift toolchains.
+
+`extras/descent-dual-numbers.swrs` is the
+same example without that requirement: the function is written generically and
+run on dual numbers, which carry a slope along with every value. Swap it into
+`src/` in place of `descent.swrs` to build with Xcode's toolchain alone.
 
 ## Limits of the prototype
 
