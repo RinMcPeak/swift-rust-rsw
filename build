@@ -17,16 +17,23 @@ glue is a C header with a thin generated layer on each side of it:
 
 Mark what should cross the boundary with a `// @interop` line directly above it:
 
-    Swift   // @interop        Rust   // @interop
-            enum Weather { }          pub fn advice_for(weather: Weather) -> String { }
+    Swift   enum      mirrored into Rust as an enum
+    Swift   protocol  mirrored into Rust as a trait; Rust calls the Swift methods
+    Rust    pub struct  mirrored into Swift as a struct
+    Rust    pub fn    callable from Swift
 
 Only the *signatures* of marked items feed the glue. Editing a function body
 recompiles that language; editing a signature also regenerates the glue.
 
 This is a prototype: signatures are read with regular expressions, not a real
-parser. Supported across the boundary are payload-free Swift enums, and Rust
-functions taking and returning i32, i64, f64, bool and those enums (plus String
-and nothing as return types).
+parser. What can cross:
+
+    scalars      i32, i64, f64, bool (Int32, Int64, Double, Bool in Swift)
+    String       as a return value or a struct field
+    enums        payload-free, declared in Swift
+    protocols    declared in Swift, methods without parameters, taken by Rust
+                 functions as `&dyn Name`
+    structs      declared in Rust with pub fields, returned to Swift
 """
 
 import hashlib
@@ -47,10 +54,15 @@ RUST_TARGET = BUILD / "rust"
 SIGNATURE_FILE = GENERATED / ".signature"
 MARKER = r"//[ \t]*@interop[ \t]*\n\s*"
 
+MARKED = MARKER + r"(?:#\[[^\]]*\]\s*)*"
+
 Enum = namedtuple("Enum", "name cases")
+Method = namedtuple("Method", "name returns")
+Protocol = namedtuple("Protocol", "name methods")
 Parameter = namedtuple("Parameter", "name type")
+Struct = namedtuple("Struct", "module name fields")
 Function = namedtuple("Function", "module name parameters returns")
-Boundary = namedtuple("Boundary", "enums functions rust_modules")
+Boundary = namedtuple("Boundary", "enums protocols structs functions rust_modules")
 
 
 class BuildError(Exception):
@@ -68,6 +80,9 @@ SCALARS = {
     "bool": ("bool", "Bool"),
 }
 
+# Swift spellings are normalised to the Rust ones as soon as they are read.
+RUST_NAME_OF_SWIFT_TYPE = {swift: rust for rust, (_, swift) in SCALARS.items()}
+
 
 # ===========================================================================
 # Reading the sources
@@ -82,9 +97,13 @@ def rust_files():
 
 
 def read_boundary():
-    enums = [enum for file in swift_files() for enum in enums_marked_in(file)]
-    functions = [fn for file in rust_files() for fn in functions_marked_in(file)]
-    boundary = Boundary(enums, functions, rust_modules())
+    boundary = Boundary(
+        enums=[enum for file in swift_files() for enum in enums_marked_in(file)],
+        protocols=[protocol for file in swift_files() for protocol in protocols_marked_in(file)],
+        structs=[struct for file in rust_files() for struct in structs_marked_in(file)],
+        functions=[function for file in rust_files() for function in functions_marked_in(file)],
+        rust_modules=rust_modules(),
+    )
     check_types_are_supported(boundary)
     return boundary
 
@@ -112,8 +131,51 @@ def cases_declared_in(enum_body, enum_name, swift_file):
     return cases
 
 
+def protocols_marked_in(swift_file):
+    pattern = MARKER + r"(?:public\s+)?protocol\s+(\w+)[^{]*\{(.*?)\n\}"
+    text = swift_file.read_text()
+    return [
+        Protocol(name, methods_required_by(body, name, swift_file))
+        for name, body in re.findall(pattern, text, re.DOTALL)
+    ]
+
+
+def methods_required_by(protocol_body, protocol_name, swift_file):
+    methods = []
+    requirement = r"func\s+(\w+)\s*\(([^)]*)\)\s*(?:->\s*(\w+))?"
+    for name, parameter_list, returns in re.findall(requirement, protocol_body):
+        if parameter_list.strip():
+            raise BuildError(
+                f"{relative(swift_file)}: {protocol_name}.{name} takes parameters; "
+                "protocol methods that cross the boundary cannot take any yet."
+            )
+        methods.append(Method(name, RUST_NAME_OF_SWIFT_TYPE.get(returns, returns or "()")))
+    if not methods:
+        raise BuildError(f"{relative(swift_file)}: protocol {protocol_name} requires no methods.")
+    return methods
+
+
+def structs_marked_in(rust_file):
+    pattern = MARKED + r"pub\s+struct\s+(\w+)\s*\{(.*?)\}"
+    text = rust_file.read_text()
+    return [
+        Struct(rust_file.stem, name, fields_declared_in(body, name, rust_file))
+        for name, body in re.findall(pattern, text, re.DOTALL)
+    ]
+
+
+def fields_declared_in(struct_body, struct_name, rust_file):
+    fields = [
+        Parameter(name, type_name.strip())
+        for name, type_name in re.findall(r"pub\s+(\w+)\s*:\s*([^,\n]+)", struct_body)
+    ]
+    if not fields:
+        raise BuildError(f"{relative(rust_file)}: struct {struct_name} has no pub fields to share.")
+    return fields
+
+
 def functions_marked_in(rust_file):
-    pattern = MARKER + r"pub\s+fn\s+(\w+)\s*\(([^)]*)\)\s*(?:->\s*([^{]+?))?\s*\{"
+    pattern = MARKED + r"pub\s+fn\s+(\w+)\s*\(([^)]*)\)\s*(?:->\s*([^{]+?))?\s*\{"
     text = rust_file.read_text()
     return [
         Function(rust_file.stem, name, parameters_in(parameter_list), returns or "()")
@@ -125,7 +187,7 @@ def parameters_in(parameter_list):
     parameters = []
     for parameter in filter(None, (p.strip() for p in parameter_list.split(","))):
         name, type_name = (part.strip() for part in parameter.split(":", 1))
-        parameters.append(Parameter(name, type_name))
+        parameters.append(Parameter(name, " ".join(type_name.split())))
     return parameters
 
 
@@ -139,22 +201,34 @@ def rust_modules():
     return modules
 
 
+# ---------------------------------------------------------------------------
+# Each position a type can appear in accepts a different set of types.
+# ---------------------------------------------------------------------------
+
 def check_types_are_supported(boundary):
-    enum_names = {enum.name for enum in boundary.enums}
+    values = set(SCALARS) | {enum.name for enum in boundary.enums}
+    protocol_references = {f"&dyn {protocol.name}" for protocol in boundary.protocols}
+    struct_names = {struct.name for struct in boundary.structs}
+
+    for protocol in boundary.protocols:
+        for method in protocol.methods:
+            require(method.returns, values | {"String", "()"}, f"protocol {protocol.name}, method {method.name}")
+    for struct in boundary.structs:
+        for field in struct.fields:
+            require(field.type, values | {"String"}, f"{struct.module}.rs, struct {struct.name}")
     for function in boundary.functions:
+        place = f"{function.module}.rs, fn {function.name}"
         for parameter in function.parameters:
-            if parameter.type not in SCALARS and parameter.type not in enum_names:
-                raise BuildError(unsupported(function, parameter.type, enum_names))
-        if function.returns not in SCALARS and function.returns not in enum_names | {"String", "()"}:
-            raise BuildError(unsupported(function, function.returns, enum_names))
+            require(parameter.type, values | protocol_references, place)
+        require(function.returns, values | struct_names | {"String", "()"}, place)
 
 
-def unsupported(function, type_name, enum_names):
-    known = ", ".join(sorted(set(SCALARS) | enum_names))
-    return (
-        f"{function.module}.rs: {function.name} uses `{type_name}`, which the glue "
-        f"cannot carry yet. Known types: {known} (and String or nothing as a return)."
-    )
+def require(type_name, accepted, place):
+    if type_name not in accepted:
+        raise BuildError(
+            f"{place}: `{type_name}` cannot cross the boundary there. "
+            f"Accepted in that position: {', '.join(sorted(accepted))}."
+        )
 
 
 # ===========================================================================
@@ -162,7 +236,9 @@ def unsupported(function, type_name, enum_names):
 # ===========================================================================
 
 def signature_of(boundary):
-    return hashlib.sha256(repr(boundary).encode()).hexdigest()
+    """Covers the marked signatures and this tool, since either can change the glue."""
+    generator = Path(__file__).read_bytes()
+    return hashlib.sha256(repr(boundary).encode() + generator).hexdigest()
 
 
 def glue_is_current(boundary):
@@ -207,8 +283,24 @@ def lower_camel(snake_name):
     return first + "".join(word.capitalize() for word in rest)
 
 
+def snake_case(camel_name):
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", camel_name).lower()
+
+
 def is_enum(type_name, boundary):
     return any(enum.name == type_name for enum in boundary.enums)
+
+
+def is_struct(type_name, boundary):
+    return any(struct.name == type_name for struct in boundary.structs)
+
+
+def is_protocol_reference(type_name):
+    return type_name.startswith("&dyn ")
+
+
+def protocol_named_in(type_name):
+    return type_name[len("&dyn "):]
 
 
 def c_type(type_name, boundary):
@@ -216,13 +308,32 @@ def c_type(type_name, boundary):
         return "void"
     if type_name == "String":
         return "char *"
-    return "int32_t" if is_enum(type_name, boundary) else SCALARS[type_name][0]
+    if is_enum(type_name, boundary):
+        return "int32_t"
+    if is_struct(type_name, boundary):
+        return f"Interop{type_name}"
+    if is_protocol_reference(type_name):
+        return f"Interop{protocol_named_in(type_name)}"
+    return SCALARS[type_name][0]
 
 
 def swift_type(type_name, boundary):
-    if type_name == "String" or is_enum(type_name, boundary):
-        return type_name
-    return SCALARS[type_name][1]
+    if is_protocol_reference(type_name):
+        return f"any {protocol_named_in(type_name)}"
+    if type_name in SCALARS:
+        return SCALARS[type_name][1]
+    return type_name
+
+
+def rust_type_at_boundary(type_name, boundary):
+    """The Rust spelling of what physically crosses the C ABI for a type."""
+    if type_name == "String":
+        return "*mut c_char"
+    if is_enum(type_name, boundary):
+        return "i32"
+    if is_struct(type_name, boundary) or is_protocol_reference(type_name):
+        return c_type(type_name, boundary)
+    return type_name
 
 
 # ===========================================================================
@@ -230,14 +341,41 @@ def swift_type(type_name, boundary):
 # ===========================================================================
 
 def c_header_for(boundary):
-    lines = [f"/* {BANNER} */", "#include <stdbool.h>", "#include <stdint.h>", ""]
-    for function in boundary.functions:
-        parameters = ", ".join(
-            f"{c_type(p.type, boundary)} {p.name}" for p in function.parameters
-        ) or "void"
-        lines.append(f"{c_type(function.returns, boundary)} {symbol_for(function)}({parameters});")
-    lines.append("void interop_free_string(char *string);")
-    return "\n".join(lines) + "\n"
+    sections = [f"/* {BANNER} */\n#include <stdbool.h>\n#include <stdint.h>"]
+    sections += [c_method_table_for(protocol, boundary) for protocol in boundary.protocols]
+    sections += [c_struct_for(struct, boundary) for struct in boundary.structs]
+    sections.append("\n".join(
+        [c_declaration_of(function, boundary) for function in boundary.functions]
+        + ["void interop_free_string(char *string);"]
+    ))
+    return "\n\n".join(sections) + "\n"
+
+
+def c_method_table_for(protocol, boundary):
+    """A Swift value behind a protocol: an opaque instance plus one C function per method."""
+    methods = "".join(
+        f"    {c_type(method.returns, boundary)} (*{snake_case(method.name)})(void *instance);\n"
+        for method in protocol.methods
+    )
+    return (
+        "typedef struct {\n"
+        "    void *interop_instance;\n"
+        f"{methods}"
+        "    void (*interop_release)(void *instance);\n"
+        f"}} Interop{protocol.name};"
+    )
+
+
+def c_struct_for(struct, boundary):
+    fields = "".join(f"    {c_type(field.type, boundary)} {field.name};\n" for field in struct.fields)
+    return f"typedef struct {{\n{fields}}} Interop{struct.name};"
+
+
+def c_declaration_of(function, boundary):
+    parameters = ", ".join(
+        f"{c_type(p.type, boundary)} {p.name}" for p in function.parameters
+    ) or "void"
+    return f"{c_type(function.returns, boundary)} {symbol_for(function)}({parameters});"
 
 
 # ===========================================================================
@@ -253,8 +391,14 @@ def rust_crate_root_for(boundary):
 
 
 def rust_glue_for(boundary):
-    sections = [f"// {BANNER}", "#![allow(dead_code)]", "use std::ffi::{c_char, CString};"]
+    sections = [
+        f"// {BANNER}",
+        "#![allow(dead_code)]",
+        "use std::ffi::{c_char, c_void, CStr, CString};",
+    ]
     sections += [rust_mirror_of(enum) for enum in boundary.enums]
+    sections += [rust_trait_for(protocol, boundary) for protocol in boundary.protocols]
+    sections += [rust_struct_carrier_for(struct, boundary) for struct in boundary.structs]
     sections += [rust_shim_for(function, boundary) for function in boundary.functions]
     sections.append(RUST_STRING_SUPPORT)
     return "\n\n".join(sections) + "\n"
@@ -281,23 +425,110 @@ def rust_mirror_of(enum):
     )
 
 
+def rust_trait_for(protocol, boundary):
+    """
+    The Swift protocol becomes a Rust trait. Interop<Name> is the Swift value as
+    it arrives: it implements the trait by calling back into Swift, and releases
+    the Swift value when Rust drops it.
+    """
+    carrier = f"Interop{protocol.name}"
+    requirements = "".join(
+        f"    fn {snake_case(m.name)}(&self){rust_arrow(m.returns)};\n" for m in protocol.methods
+    )
+    table = "".join(
+        f'    {snake_case(m.name)}: extern "C" fn(*mut c_void)'
+        f"{rust_arrow(rust_type_at_boundary(m.returns, boundary))},\n"
+        for m in protocol.methods
+    )
+    calls = "".join(rust_call_into_swift(m, boundary) for m in protocol.methods)
+    return (
+        f"/// Mirror of the Swift protocol `{protocol.name}`.\n"
+        f"pub trait {protocol.name} {{\n{requirements}}}\n\n"
+        "#[repr(C)]\n"
+        f"pub struct {carrier} {{\n"
+        "    interop_instance: *mut c_void,\n"
+        f"{table}"
+        '    interop_release: extern "C" fn(*mut c_void),\n'
+        "}\n\n"
+        f"impl {protocol.name} for {carrier} {{\n{calls}}}\n\n"
+        f"impl Drop for {carrier} {{\n"
+        "    fn drop(&mut self) {\n"
+        "        (self.interop_release)(self.interop_instance)\n"
+        "    }\n"
+        "}"
+    )
+
+
+def rust_arrow(type_name):
+    return "" if type_name == "()" else f" -> {type_name}"
+
+
+def rust_call_into_swift(method, boundary):
+    name = snake_case(method.name)
+    call = f"(self.{name})(self.interop_instance)"
+    if method.returns == "String":
+        call = f"string_from_swift({call})"
+    elif is_enum(method.returns, boundary):
+        call = f"{method.returns}::from_interop({call})"
+    return (
+        f"    fn {name}(&self){rust_arrow(method.returns)} {{\n"
+        f"        {call}\n"
+        "    }\n"
+    )
+
+
+def rust_struct_carrier_for(struct, boundary):
+    """The C-layout twin of a Rust struct, which is what actually travels to Swift."""
+    source = f"crate::{struct.module}::{struct.name}"
+    fields = "".join(
+        f"    {field.name}: {rust_type_at_boundary(field.type, boundary)},\n" for field in struct.fields
+    )
+    conversions = "".join(
+        f"            {field.name}: {rust_value_leaving(f'value.{field.name}', field.type, boundary)},\n"
+        for field in struct.fields
+    )
+    return (
+        "#[repr(C)]\n"
+        f"pub struct Interop{struct.name} {{\n{fields}}}\n\n"
+        f"impl From<{source}> for Interop{struct.name} {{\n"
+        f"    fn from(value: {source}) -> Self {{\n"
+        f"        Self {{\n{conversions}        }}\n"
+        "    }\n"
+        "}"
+    )
+
+
+def rust_value_leaving(expression, type_name, boundary):
+    """Converts a Rust value into the form that crosses to Swift."""
+    if type_name == "String":
+        return f"into_c_string({expression})"
+    if is_enum(type_name, boundary):
+        return f"{expression} as i32"
+    if is_struct(type_name, boundary):
+        return f"{expression}.into()"
+    return expression
+
+
+def rust_value_arriving(parameter, boundary):
+    """Converts what crossed from Swift into the type the Rust function expects."""
+    if is_enum(parameter.type, boundary):
+        return f"{parameter.type}::from_interop({parameter.name})"
+    if is_protocol_reference(parameter.type):
+        return f"&{parameter.name}"
+    return parameter.name
+
+
 def rust_shim_for(function, boundary):
     parameters = ", ".join(
-        f"{p.name}: {'i32' if is_enum(p.type, boundary) else p.type}" for p in function.parameters
+        f"{p.name}: {rust_type_at_boundary(p.type, boundary)}" for p in function.parameters
     )
-    arguments = ", ".join(
-        f"{p.type}::from_interop({p.name})" if is_enum(p.type, boundary) else p.name
-        for p in function.parameters
-    )
+    arguments = ", ".join(rust_value_arriving(p, boundary) for p in function.parameters)
     call = f"crate::{function.module}::{function.name}({arguments})"
     if function.returns == "()":
-        returns, body = "", f"{call};"
-    elif function.returns == "String":
-        returns, body = " -> *mut c_char", f"into_c_string({call})"
-    elif is_enum(function.returns, boundary):
-        returns, body = " -> i32", f"{call} as i32"
+        body = f"{call};"
     else:
-        returns, body = f" -> {function.returns}", call
+        body = rust_value_leaving(call, function.returns, boundary)
+    returns = rust_arrow(rust_type_at_boundary(function.returns, boundary))
     return (
         "#[no_mangle]\n"
         f'pub extern "C" fn {symbol_for(function)}({parameters}){returns} {{\n'
@@ -308,8 +539,9 @@ def rust_shim_for(function, boundary):
 
 RUST_STRING_SUPPORT = """\
 /*
- A returned String is handed to Swift as an owned C string. Swift copies it
- and gives the pointer straight back to interop_free_string.
+ Strings cross as owned C strings, and each side frees with the allocator that
+ made them: Rust strings go back to interop_free_string, Swift strings (made
+ with strdup) are released with free.
 */
 fn into_c_string(string: String) -> *mut c_char {
     CString::new(string).unwrap_or_default().into_raw()
@@ -320,6 +552,16 @@ pub extern "C" fn interop_free_string(string: *mut c_char) {
     if !string.is_null() {
         drop(unsafe { CString::from_raw(string) });
     }
+}
+
+extern "C" {
+    fn free(pointer: *mut c_void);
+}
+
+fn string_from_swift(pointer: *mut c_char) -> String {
+    let string = unsafe { CStr::from_ptr(pointer) }.to_string_lossy().into_owned();
+    unsafe { free(pointer.cast()) };
+    string
 }"""
 
 
@@ -328,8 +570,10 @@ pub extern "C" fn interop_free_string(string: *mut c_char) {
 # ===========================================================================
 
 def swift_glue_for(boundary):
-    sections = [f"// {BANNER}"]
+    sections = [f"// {BANNER}\n\nimport Foundation"]
     sections += [swift_conversions_for(enum) for enum in boundary.enums]
+    sections += [swift_handle_for(protocol, boundary) for protocol in boundary.protocols]
+    sections += [swift_mirror_of(struct, boundary) for struct in boundary.structs]
     sections += [swift_wrapper_for(function, boundary) for function in boundary.functions]
     return "\n\n".join(sections) + "\n"
 
@@ -358,29 +602,105 @@ def swift_conversions_for(enum):
     )
 
 
+def swift_handle_for(protocol, boundary):
+    """
+    A value behind a Swift protocol is boxed, retained, and handed to Rust with
+    one C function per protocol method. Rust releases the box when it is done.
+    """
+    name, box = protocol.name, f"Interop{protocol.name}Box"
+    methods = "".join(
+        f"        {snake_case(m.name)}: {{ instance in {swift_answer_for(m, box, boundary)} }},\n"
+        for m in protocol.methods
+    )
+    return (
+        f"private final class {box} {{\n"
+        f"    let value: any {name}\n\n"
+        f"    init(_ value: any {name}) {{\n"
+        "        self.value = value\n"
+        "    }\n\n"
+        f"    static func value(at instance: UnsafeMutableRawPointer?) -> any {name} {{\n"
+        f"        return Unmanaged<{box}>.fromOpaque(instance!).takeUnretainedValue().value\n"
+        "    }\n"
+        "}\n\n"
+        f"private func interopHandle(for value: any {name}) -> Interop{name} {{\n"
+        f"    return Interop{name}(\n"
+        f"        interop_instance: Unmanaged.passRetained({box}(value)).toOpaque(),\n"
+        f"{methods}"
+        f"        interop_release: {{ instance in Unmanaged<{box}>.fromOpaque(instance!).release() }}\n"
+        "    )\n"
+        "}"
+    )
+
+
+def swift_answer_for(method, box, boundary):
+    answer = f"{box}.value(at: instance).{method.name}()"
+    if method.returns == "String":
+        return f"strdup({answer})"
+    if is_enum(method.returns, boundary):
+        return f"{answer}.interopRaw"
+    return answer
+
+
+def swift_mirror_of(struct, boundary):
+    properties = "".join(
+        f"    let {lower_camel(field.name)}: {swift_type(field.type, boundary)}\n"
+        for field in struct.fields
+    )
+    assignments = "".join(swift_assignment_of(field, boundary) for field in struct.fields)
+    return (
+        f"/// Mirror of the Rust struct `{struct.module}::{struct.name}`.\n"
+        f"struct {struct.name} {{\n{properties}}}\n\n"
+        f"extension {struct.name} {{\n"
+        f"    init(interop carried: Interop{struct.name}) {{\n"
+        f"{assignments}"
+        "    }\n"
+        "}"
+    )
+
+
+def swift_assignment_of(field, boundary):
+    property_name, carried = lower_camel(field.name), f"carried.{field.name}"
+    if field.type == "String":
+        return (
+            f"        {property_name} = String(cString: {carried}!)\n"
+            f"        interop_free_string({carried})\n"
+        )
+    if is_enum(field.type, boundary):
+        return f"        {property_name} = {field.type}(interopRaw: {carried})\n"
+    return f"        {property_name} = {carried}\n"
+
+
+def swift_value_leaving(parameter, boundary):
+    name = lower_camel(parameter.name)
+    if is_enum(parameter.type, boundary):
+        return f"{name}.interopRaw"
+    if is_protocol_reference(parameter.type):
+        return f"interopHandle(for: {name})"
+    return name
+
+
 def swift_wrapper_for(function, boundary):
     parameters = ", ".join(
         f"{'_ ' if index == 0 else ''}{lower_camel(p.name)}: {swift_type(p.type, boundary)}"
         for index, p in enumerate(function.parameters)
     )
-    arguments = ", ".join(
-        lower_camel(p.name) + (".interopRaw" if is_enum(p.type, boundary) else "")
-        for p in function.parameters
-    )
+    arguments = ", ".join(swift_value_leaving(p, boundary) for p in function.parameters)
     call = f"{symbol_for(function)}({arguments})"
+    returns = "" if function.returns == "()" else f" -> {swift_type(function.returns, boundary)}"
     if function.returns == "()":
-        returns, body = "", f"    {call}"
+        body = f"    {call}"
     elif function.returns == "String":
-        returns = " -> String"
         body = (
             f"    let owned = {call}!\n"
             "    defer { interop_free_string(owned) }\n"
             "    return String(cString: owned)"
         )
     elif is_enum(function.returns, boundary):
-        returns, body = f" -> {function.returns}", f"    return {function.returns}(interopRaw: {call})"
+        body = f"    return {function.returns}(interopRaw: {call})"
+    elif is_struct(function.returns, boundary):
+        body = f"    return {function.returns}(interop: {call})"
     else:
-        returns, body = f" -> {swift_type(function.returns, boundary)}", f"    return {call}"
+        body = f"    return {call}"
     return (
         f"/// Implemented in Rust: `{function.module}::{function.name}`.\n"
         f"func {lower_camel(function.name)}({parameters}){returns} {{\n{body}\n}}"
