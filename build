@@ -1,0 +1,526 @@
+#!/usr/bin/env python3
+"""
+One build for Swift and Rust.
+
+    ./build          regenerate glue if needed, compile both languages, link
+    ./build run      the same, then run the linked program
+    ./build watch    rebuild and rerun whenever a file under src/ changes
+    ./build clean    remove .build/ and generated/
+
+How the two languages meet
+--------------------------
+The C ABI is the one calling convention both compilers speak natively, so the
+glue is a C header with a thin generated layer on each side of it:
+
+    Swift caller -> generated/Glue.swift -> generated/glue.h
+                 -> generated/glue.rs    -> your Rust function
+
+Mark what should cross the boundary with a `// @interop` line directly above it:
+
+    Swift   // @interop        Rust   // @interop
+            enum Weather { }          pub fn advice_for(weather: Weather) -> String { }
+
+Only the *signatures* of marked items feed the glue. Editing a function body
+recompiles that language; editing a signature also regenerates the glue.
+
+This is a prototype: signatures are read with regular expressions, not a real
+parser. Supported across the boundary are payload-free Swift enums, and Rust
+functions taking and returning i32, i64, f64, bool and those enums (plus String
+and nothing as return types).
+"""
+
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from collections import namedtuple
+from pathlib import Path
+
+PROJECT = Path(__file__).resolve().parent
+SOURCES = PROJECT / "src"
+GENERATED = PROJECT / "generated"
+BUILD = PROJECT / ".build"
+RUST_TARGET = BUILD / "rust"
+SIGNATURE_FILE = GENERATED / ".signature"
+MARKER = r"//[ \t]*@interop[ \t]*\n\s*"
+
+Enum = namedtuple("Enum", "name cases")
+Parameter = namedtuple("Parameter", "name type")
+Function = namedtuple("Function", "module name parameters returns")
+Boundary = namedtuple("Boundary", "enums functions rust_modules")
+
+
+class BuildError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------------------
+# Scalar types that cross the boundary unchanged: Rust name -> (C, Swift).
+# Enums cross as int32_t and are converted by the glue on both sides.
+# ---------------------------------------------------------------------------
+SCALARS = {
+    "i32": ("int32_t", "Int32"),
+    "i64": ("int64_t", "Int64"),
+    "f64": ("double", "Double"),
+    "bool": ("bool", "Bool"),
+}
+
+
+# ===========================================================================
+# Reading the sources
+# ===========================================================================
+
+def swift_files():
+    return sorted(SOURCES.rglob("*.swift"))
+
+
+def rust_files():
+    return sorted(SOURCES.rglob("*.rs"))
+
+
+def read_boundary():
+    enums = [enum for file in swift_files() for enum in enums_marked_in(file)]
+    functions = [fn for file in rust_files() for fn in functions_marked_in(file)]
+    boundary = Boundary(enums, functions, rust_modules())
+    check_types_are_supported(boundary)
+    return boundary
+
+
+def enums_marked_in(swift_file):
+    pattern = MARKER + r"(?:public\s+)?enum\s+(\w+)[^{]*\{(.*?)\n\}"
+    text = swift_file.read_text()
+    return [
+        Enum(name, cases_declared_in(body, name, swift_file))
+        for name, body in re.findall(pattern, text, re.DOTALL)
+    ]
+
+
+def cases_declared_in(enum_body, enum_name, swift_file):
+    cases = []
+    for declaration in re.findall(r"^\s*case\s+(.+)$", enum_body, re.MULTILINE):
+        if "(" in declaration:
+            raise BuildError(
+                f"{relative(swift_file)}: enum {enum_name} has a case with a payload; "
+                "only payload-free enums can cross the boundary so far."
+            )
+        cases += [case.split("=")[0].strip() for case in declaration.split(",")]
+    if not cases:
+        raise BuildError(f"{relative(swift_file)}: enum {enum_name} has no cases.")
+    return cases
+
+
+def functions_marked_in(rust_file):
+    pattern = MARKER + r"pub\s+fn\s+(\w+)\s*\(([^)]*)\)\s*(?:->\s*([^{]+?))?\s*\{"
+    text = rust_file.read_text()
+    return [
+        Function(rust_file.stem, name, parameters_in(parameter_list), returns or "()")
+        for name, parameter_list, returns in re.findall(pattern, text)
+    ]
+
+
+def parameters_in(parameter_list):
+    parameters = []
+    for parameter in filter(None, (p.strip() for p in parameter_list.split(","))):
+        name, type_name = (part.strip() for part in parameter.split(":", 1))
+        parameters.append(Parameter(name, type_name))
+    return parameters
+
+
+def rust_modules():
+    """Every Rust file becomes a module of the generated crate root."""
+    modules = [(file.stem, file.relative_to(SOURCES).as_posix()) for file in rust_files()]
+    names = [name for name, _ in modules]
+    for name in names:
+        if names.count(name) > 1:
+            raise BuildError(f"Two Rust files are both named {name}.rs; module names must be unique.")
+    return modules
+
+
+def check_types_are_supported(boundary):
+    enum_names = {enum.name for enum in boundary.enums}
+    for function in boundary.functions:
+        for parameter in function.parameters:
+            if parameter.type not in SCALARS and parameter.type not in enum_names:
+                raise BuildError(unsupported(function, parameter.type, enum_names))
+        if function.returns not in SCALARS and function.returns not in enum_names | {"String", "()"}:
+            raise BuildError(unsupported(function, function.returns, enum_names))
+
+
+def unsupported(function, type_name, enum_names):
+    known = ", ".join(sorted(set(SCALARS) | enum_names))
+    return (
+        f"{function.module}.rs: {function.name} uses `{type_name}`, which the glue "
+        f"cannot carry yet. Known types: {known} (and String or nothing as a return)."
+    )
+
+
+# ===========================================================================
+# Deciding whether the glue is stale
+# ===========================================================================
+
+def signature_of(boundary):
+    return hashlib.sha256(repr(boundary).encode()).hexdigest()
+
+
+def glue_is_current(boundary):
+    glue_files = [GENERATED / name for name in ("glue.h", "glue.rs", "lib.rs", "Glue.swift")]
+    return (
+        all(file.exists() for file in glue_files)
+        and SIGNATURE_FILE.exists()
+        and SIGNATURE_FILE.read_text() == signature_of(boundary)
+    )
+
+
+def regenerate_glue_if_signatures_changed(boundary):
+    if glue_is_current(boundary):
+        announce("glue", "signatures unchanged, keeping generated/")
+        return
+    GENERATED.mkdir(exist_ok=True)
+    (GENERATED / "glue.h").write_text(c_header_for(boundary))
+    (GENERATED / "glue.rs").write_text(rust_glue_for(boundary))
+    (GENERATED / "lib.rs").write_text(rust_crate_root_for(boundary))
+    (GENERATED / "Glue.swift").write_text(swift_glue_for(boundary))
+    SIGNATURE_FILE.write_text(signature_of(boundary))
+    announce("glue", "signatures changed, regenerated generated/")
+
+
+# ===========================================================================
+# Naming helpers shared by the generators
+# ===========================================================================
+
+BANNER = "Generated by ./build from the @interop signatures. Edits here are overwritten."
+
+
+def symbol_for(function):
+    return f"interop_{function.name}"
+
+
+def upper_camel(swift_case):
+    return swift_case[0].upper() + swift_case[1:]
+
+
+def lower_camel(snake_name):
+    first, *rest = snake_name.split("_")
+    return first + "".join(word.capitalize() for word in rest)
+
+
+def is_enum(type_name, boundary):
+    return any(enum.name == type_name for enum in boundary.enums)
+
+
+def c_type(type_name, boundary):
+    if type_name == "()":
+        return "void"
+    if type_name == "String":
+        return "char *"
+    return "int32_t" if is_enum(type_name, boundary) else SCALARS[type_name][0]
+
+
+def swift_type(type_name, boundary):
+    if type_name == "String" or is_enum(type_name, boundary):
+        return type_name
+    return SCALARS[type_name][1]
+
+
+# ===========================================================================
+# The C header: the contract both compilers agree on
+# ===========================================================================
+
+def c_header_for(boundary):
+    lines = [f"/* {BANNER} */", "#include <stdbool.h>", "#include <stdint.h>", ""]
+    for function in boundary.functions:
+        parameters = ", ".join(
+            f"{c_type(p.type, boundary)} {p.name}" for p in function.parameters
+        ) or "void"
+        lines.append(f"{c_type(function.returns, boundary)} {symbol_for(function)}({parameters});")
+    lines.append("void interop_free_string(char *string);")
+    return "\n".join(lines) + "\n"
+
+
+# ===========================================================================
+# The Rust side: mirrored enums and extern "C" shims around the real functions
+# ===========================================================================
+
+def rust_crate_root_for(boundary):
+    lines = [f"// {BANNER}", ""]
+    for name, path in boundary.rust_modules:
+        lines += [f'#[path = "../src/{path}"]', f"mod {name};"]
+    lines += ["mod glue;", "", "#[allow(unused_imports)]", "pub use glue::*;"]
+    return "\n".join(lines) + "\n"
+
+
+def rust_glue_for(boundary):
+    sections = [f"// {BANNER}", "#![allow(dead_code)]", "use std::ffi::{c_char, CString};"]
+    sections += [rust_mirror_of(enum) for enum in boundary.enums]
+    sections += [rust_shim_for(function, boundary) for function in boundary.functions]
+    sections.append(RUST_STRING_SUPPORT)
+    return "\n\n".join(sections) + "\n"
+
+
+def rust_mirror_of(enum):
+    variants = "".join(f"    {upper_camel(case)},\n" for case in enum.cases)
+    arms = "".join(
+        f"            {index} => Self::{upper_camel(case)},\n"
+        for index, case in enumerate(enum.cases)
+    )
+    return (
+        f"/// Mirror of the Swift enum `{enum.name}`.\n"
+        "#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]\n"
+        f"pub enum {enum.name} {{\n{variants}}}\n\n"
+        f"impl {enum.name} {{\n"
+        "    fn from_interop(raw: i32) -> Self {\n"
+        "        match raw {\n"
+        f"{arms}"
+        f'            _ => panic!("{enum.name} received an unknown case index {{raw}}"),\n'
+        "        }\n"
+        "    }\n"
+        "}"
+    )
+
+
+def rust_shim_for(function, boundary):
+    parameters = ", ".join(
+        f"{p.name}: {'i32' if is_enum(p.type, boundary) else p.type}" for p in function.parameters
+    )
+    arguments = ", ".join(
+        f"{p.type}::from_interop({p.name})" if is_enum(p.type, boundary) else p.name
+        for p in function.parameters
+    )
+    call = f"crate::{function.module}::{function.name}({arguments})"
+    if function.returns == "()":
+        returns, body = "", f"{call};"
+    elif function.returns == "String":
+        returns, body = " -> *mut c_char", f"into_c_string({call})"
+    elif is_enum(function.returns, boundary):
+        returns, body = " -> i32", f"{call} as i32"
+    else:
+        returns, body = f" -> {function.returns}", call
+    return (
+        "#[no_mangle]\n"
+        f'pub extern "C" fn {symbol_for(function)}({parameters}){returns} {{\n'
+        f"    {body}\n"
+        "}"
+    )
+
+
+RUST_STRING_SUPPORT = """\
+/*
+ A returned String is handed to Swift as an owned C string. Swift copies it
+ and gives the pointer straight back to interop_free_string.
+*/
+fn into_c_string(string: String) -> *mut c_char {
+    CString::new(string).unwrap_or_default().into_raw()
+}
+
+#[no_mangle]
+pub extern "C" fn interop_free_string(string: *mut c_char) {
+    if !string.is_null() {
+        drop(unsafe { CString::from_raw(string) });
+    }
+}"""
+
+
+# ===========================================================================
+# The Swift side: enum conversions and wrappers that read like native Swift
+# ===========================================================================
+
+def swift_glue_for(boundary):
+    sections = [f"// {BANNER}"]
+    sections += [swift_conversions_for(enum) for enum in boundary.enums]
+    sections += [swift_wrapper_for(function, boundary) for function in boundary.functions]
+    return "\n\n".join(sections) + "\n"
+
+
+def swift_conversions_for(enum):
+    to_raw = "".join(
+        f"        case .{case}: return {index}\n" for index, case in enumerate(enum.cases)
+    )
+    from_raw = "".join(
+        f"        case {index}: self = .{case}\n" for index, case in enumerate(enum.cases)
+    )
+    return (
+        f"extension {enum.name} {{\n"
+        "    var interopRaw: Int32 {\n"
+        "        switch self {\n"
+        f"{to_raw}"
+        "        }\n"
+        "    }\n\n"
+        "    init(interopRaw: Int32) {\n"
+        "        switch interopRaw {\n"
+        f"{from_raw}"
+        f'        default: fatalError("{enum.name} received an unknown case index \\(interopRaw)")\n'
+        "        }\n"
+        "    }\n"
+        "}"
+    )
+
+
+def swift_wrapper_for(function, boundary):
+    parameters = ", ".join(
+        f"{'_ ' if index == 0 else ''}{lower_camel(p.name)}: {swift_type(p.type, boundary)}"
+        for index, p in enumerate(function.parameters)
+    )
+    arguments = ", ".join(
+        lower_camel(p.name) + (".interopRaw" if is_enum(p.type, boundary) else "")
+        for p in function.parameters
+    )
+    call = f"{symbol_for(function)}({arguments})"
+    if function.returns == "()":
+        returns, body = "", f"    {call}"
+    elif function.returns == "String":
+        returns = " -> String"
+        body = (
+            f"    let owned = {call}!\n"
+            "    defer { interop_free_string(owned) }\n"
+            "    return String(cString: owned)"
+        )
+    elif is_enum(function.returns, boundary):
+        returns, body = f" -> {function.returns}", f"    return {function.returns}(interopRaw: {call})"
+    else:
+        returns, body = f" -> {swift_type(function.returns, boundary)}", f"    return {call}"
+    return (
+        f"/// Implemented in Rust: `{function.module}::{function.name}`.\n"
+        f"func {lower_camel(function.name)}({parameters}){returns} {{\n{body}\n}}"
+    )
+
+
+# ===========================================================================
+# Compiling and linking
+# ===========================================================================
+
+def crate_name():
+    manifest = (PROJECT / "Cargo.toml").read_text()
+    return re.search(r'^name\s*=\s*"([^"]+)"', manifest, re.MULTILINE).group(1).replace("-", "_")
+
+
+def program_path():
+    return BUILD / crate_name()
+
+
+def tool_named(name):
+    """Finds a compiler on PATH, or in ~/.cargo/bin where rustup puts cargo."""
+    found = shutil.which(name) or shutil.which(name, path=str(Path.home() / ".cargo" / "bin"))
+    if not found:
+        raise BuildError(f"`{name}` was not found. Install it, or add it to PATH, and build again.")
+    return found
+
+
+def compile_rust():
+    announce("rust", "cargo build --release")
+    run_tool([
+        tool_named("cargo"), "build", "--release", "--quiet",
+        "--manifest-path", str(PROJECT / "Cargo.toml"),
+        "--target-dir", str(RUST_TARGET),
+    ])
+
+
+def compile_swift_and_link():
+    announce("swift", f"swiftc and link -> {relative(program_path())}")
+    run_tool([
+        tool_named("swiftc"),
+        *map(str, swift_files()), str(GENERATED / "Glue.swift"),
+        "-import-objc-header", str(GENERATED / "glue.h"),
+        "-L", str(RUST_TARGET / "release"), f"-l{crate_name()}",
+        "-o", str(program_path()),
+    ])
+
+
+def run_tool(command):
+    if subprocess.run(command, cwd=PROJECT).returncode != 0:
+        raise BuildError(f"{Path(command[0]).name} failed; see its output above.")
+
+
+def build():
+    started = time.time()
+    BUILD.mkdir(exist_ok=True)
+    regenerate_glue_if_signatures_changed(read_boundary())
+    compile_rust()
+    compile_swift_and_link()
+    announce("done", f"{time.time() - started:.1f}s")
+
+
+def run_program():
+    announce("run", relative(program_path()))
+    subprocess.run([str(program_path())])
+
+
+# ===========================================================================
+# Watching
+# ===========================================================================
+
+def snapshot_of_sources():
+    watched = [*swift_files(), *rust_files(), PROJECT / "Cargo.toml"]
+    return {file: file.stat().st_mtime for file in watched if file.exists()}
+
+
+def build_and_run_reporting_errors():
+    try:
+        build()
+        run_program()
+    except BuildError as error:
+        announce("error", str(error))
+
+
+def watch():
+    build_and_run_reporting_errors()
+    seen = snapshot_of_sources()
+    announce("watch", "waiting for changes under src/ (Ctrl-C to stop)")
+    while True:
+        time.sleep(0.5)
+        current = snapshot_of_sources()
+        if current != seen:
+            seen = current
+            build_and_run_reporting_errors()
+            announce("watch", "waiting for changes under src/ (Ctrl-C to stop)")
+
+
+# ===========================================================================
+# Cleaning
+# ===========================================================================
+
+def clean():
+    for folder in (BUILD, GENERATED):
+        if folder.exists():
+            shutil.rmtree(folder)
+            announce("clean", f"removed {folder.name}/")
+
+
+# ===========================================================================
+# Command line
+# ===========================================================================
+
+def relative(path):
+    return os.path.relpath(path, PROJECT)
+
+
+def announce(stage, message):
+    print(f"[{stage:>5}] {message}", flush=True)
+
+
+def main(arguments):
+    command = arguments[0] if arguments else "build"
+    try:
+        if command == "build":
+            build()
+        elif command == "run":
+            build()
+            run_program()
+        elif command == "watch":
+            watch()
+        elif command == "clean":
+            clean()
+        else:
+            raise BuildError(f"Unknown command `{command}`. Use build, run, watch or clean.")
+    except BuildError as error:
+        announce("error", str(error))
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
