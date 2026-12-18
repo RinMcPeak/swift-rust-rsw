@@ -1,0 +1,252 @@
+// Workspace: asking questions of a graph of nodes, in plain English.
+//
+//   swift   Apple's on-device language model reduces each word to its base
+//           form, so "broke", "breaks" and "breaking" all arrive as "break".
+//           That model ships with macOS and is reachable only through Apple's
+//           frameworks.
+//   rust    The workspace is two structures: a tree of clusters that says where
+//           each node lives, and a directed graph of wires that says what feeds
+//           what. The petgraph crate supplies the graph algorithms, and this
+//           half is ordinary portable Rust that builds on any platform.
+//
+// The question crosses as one borrowed string and the answer returns as one
+// String; neither language sees the other's data structures.
+
+--- swift
+
+import NaturalLanguage
+
+let workspaceQuestions = [
+    "What broke after the login changed?",
+    "Which nodes come before payments?",
+    "Where does the cart live?",
+    "How do I get from the catalog to receipts?",
+    "In what order should everything be built?",
+]
+
+func askEveryWorkspaceQuestion() {
+    for question in workspaceQuestions {
+        let heard = baseForms(of: question)
+        print("Q: \(question)")
+        print("   Swift heard:  \(heard)")
+        print("   Rust answers: \(answerTo(heard))")
+    }
+}
+
+/*
+ A word the model has no base form for is passed through as written, so an
+ unusual node name still reaches Rust.
+*/
+func baseForms(of sentence: String) -> String {
+    let tagger = NLTagger(tagSchemes: [.lemma])
+    let wholeSentence = sentence.startIndex..<sentence.endIndex
+    tagger.string = sentence
+    tagger.setLanguage(.english, range: wholeSentence)
+
+    var words: [String] = []
+    tagger.enumerateTags(
+        in: wholeSentence,
+        unit: .word,
+        scheme: .lemma,
+        options: [.omitPunctuation, .omitWhitespace]
+    ) { baseForm, range in
+        let word = baseForm?.rawValue ?? String(sentence[range])
+        words.append(word.lowercased())
+        return true
+    }
+    return words.joined(separator: " ")
+}
+
+--- rust
+
+use petgraph::algo::{astar, toposort};
+use petgraph::graph::{DiGraph, NodeIndex};
+use petgraph::visit::{Dfs, Reversed};
+use std::sync::OnceLock;
+
+/*
+ The cluster tree. A cluster holds clusters or nodes to any depth, and the
+ compiler insists every match below handles both kinds.
+*/
+enum Tree {
+    Cluster(&'static str, Vec<Tree>),
+    Node(&'static str),
+}
+
+fn cluster_tree() -> Tree {
+    use Tree::{Cluster, Node};
+    Cluster("App", vec![
+        Cluster("Accounts", vec![Node("login"), Node("profile")]),
+        Cluster("Store", vec![
+            Node("catalog"),
+            Cluster("Purchase", vec![Node("cart"), Node("checkout")]),
+        ]),
+        Cluster("Money", vec![Node("payment"), Node("receipt")]),
+        Cluster("Shell", vec![Node("menu")]),
+    ])
+}
+
+/* A wire runs from the node that produces something to the node that uses it. */
+const WIRES: &[(&str, &str)] = &[
+    ("login", "profile"),
+    ("login", "cart"),
+    ("catalog", "cart"),
+    ("cart", "checkout"),
+    ("checkout", "payment"),
+    ("payment", "receipt"),
+    ("profile", "menu"),
+    ("cart", "menu"),
+];
+
+struct Workspace {
+    clusters: Tree,
+    wires: DiGraph<&'static str, ()>,
+}
+
+impl Workspace {
+    fn shared() -> &'static Workspace {
+        static WORKSPACE: OnceLock<Workspace> = OnceLock::new();
+        WORKSPACE.get_or_init(Workspace::assembled)
+    }
+
+    fn assembled() -> Workspace {
+        let clusters = cluster_tree();
+        let mut wires = DiGraph::new();
+        for name in node_names_in(&clusters) {
+            wires.add_node(name);
+        }
+        let mut workspace = Workspace { clusters, wires };
+        for (from, to) in WIRES {
+            let (from, to) = (workspace.node_called(from), workspace.node_called(to));
+            workspace.wires.add_edge(from, to, ());
+        }
+        workspace
+    }
+
+    fn node_called(&self, name: &str) -> NodeIndex {
+        self.wires
+            .node_indices()
+            .find(|&node| self.wires[node] == name)
+            .expect("every wire names a node of the tree")
+    }
+
+    /* The node a word refers to; "payments" still finds "payment". */
+    fn node_mentioned_by(&self, word: &str) -> Option<NodeIndex> {
+        self.wires.node_indices().find(|&node| word.starts_with(self.wires[node]))
+    }
+
+    fn build_order(&self) -> Vec<NodeIndex> {
+        toposort(&self.wires, None).expect("wires never form a loop")
+    }
+
+    fn nodes_downstream_of(&self, start: NodeIndex) -> Vec<NodeIndex> {
+        let mut search = Dfs::new(&self.wires, start);
+        let mut reached = Vec::new();
+        while let Some(node) = search.next(&self.wires) {
+            reached.push(node);
+        }
+        self.in_build_order(reached, start)
+    }
+
+    fn nodes_upstream_of(&self, start: NodeIndex) -> Vec<NodeIndex> {
+        let against_the_wires = Reversed(&self.wires);
+        let mut search = Dfs::new(against_the_wires, start);
+        let mut reached = Vec::new();
+        while let Some(node) = search.next(against_the_wires) {
+            reached.push(node);
+        }
+        self.in_build_order(reached, start)
+    }
+
+    fn in_build_order(&self, nodes: Vec<NodeIndex>, except: NodeIndex) -> Vec<NodeIndex> {
+        self.build_order()
+            .into_iter()
+            .filter(|node| *node != except && nodes.contains(node))
+            .collect()
+    }
+
+    fn shortest_route(&self, from: NodeIndex, to: NodeIndex) -> Option<Vec<NodeIndex>> {
+        let every_wire_costs_one = |_| 1;
+        let no_estimate = |_| 0;
+        astar(&self.wires, from, |node| node == to, every_wire_costs_one, no_estimate)
+            .map(|(_length, route)| route)
+    }
+
+    fn names(&self, nodes: &[NodeIndex], separator: &str) -> String {
+        let names: Vec<&str> = nodes.iter().map(|&node| self.wires[node]).collect();
+        names.join(separator)
+    }
+}
+
+fn node_names_in(tree: &Tree) -> Vec<&'static str> {
+    match tree {
+        Tree::Node(name) => vec![*name],
+        Tree::Cluster(_, children) => children.iter().flat_map(node_names_in).collect(),
+    }
+}
+
+fn path_to(name: &str, tree: &Tree) -> Option<Vec<&'static str>> {
+    match tree {
+        Tree::Node(own_name) => (*own_name == name).then(|| vec![*own_name]),
+        Tree::Cluster(cluster, children) => children
+            .iter()
+            .find_map(|child| path_to(name, child))
+            .map(|path_below| [vec![*cluster], path_below].concat()),
+    }
+}
+
+/* What a question is asking for, once its words have been recognised. */
+enum Question {
+    WhatBreaksAfter(NodeIndex),
+    WhatComesBefore(NodeIndex),
+    WhereLives(NodeIndex),
+    RouteBetween(NodeIndex, NodeIndex),
+    BuildOrder,
+    NotUnderstood,
+}
+
+fn question_in(words: &[&str], workspace: &Workspace) -> Question {
+    let asks = |about: &str| words.iter().any(|word| word.starts_with(about));
+    let nodes: Vec<NodeIndex> = words
+        .iter()
+        .filter_map(|word| workspace.node_mentioned_by(word))
+        .collect();
+
+    match nodes[..] {
+        [from, to] if asks("from") => Question::RouteBetween(from, to),
+        [node] if asks("break") || asks("affect") => Question::WhatBreaksAfter(node),
+        [node] if asks("before") || asks("depend") => Question::WhatComesBefore(node),
+        [node] if asks("where") || asks("live") => Question::WhereLives(node),
+        [] if asks("order") || asks("build") => Question::BuildOrder,
+        _ => Question::NotUnderstood,
+    }
+}
+
+// @interop
+pub fn answer_to(question: &str) -> String {
+    let workspace = Workspace::shared();
+    let words: Vec<&str> = question.split_whitespace().collect();
+
+    match question_in(&words, workspace) {
+        Question::WhatBreaksAfter(node) => format!(
+            "a change to {} reaches {}",
+            workspace.wires[node],
+            workspace.names(&workspace.nodes_downstream_of(node), ", ")
+        ),
+        Question::WhatComesBefore(node) => format!(
+            "{} depends on {}",
+            workspace.wires[node],
+            workspace.names(&workspace.nodes_upstream_of(node), ", ")
+        ),
+        Question::WhereLives(node) => {
+            let path = path_to(workspace.wires[node], &workspace.clusters);
+            path.expect("every node is in the tree").join(" > ")
+        }
+        Question::RouteBetween(from, to) => match workspace.shortest_route(from, to) {
+            Some(route) => workspace.names(&route, " -> "),
+            None => format!("no wires lead from {} to {}", workspace.wires[from], workspace.wires[to]),
+        },
+        Question::BuildOrder => workspace.names(&workspace.build_order(), ", "),
+        Question::NotUnderstood => String::from("I could not tell what that asks about the workspace"),
+    }
+}

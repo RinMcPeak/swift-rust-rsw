@@ -9,3 +9,6 @@ edition = "2021"
 [lib]
 path = "generated/lib.rs"
 crate-type = ["staticlib"]
+
+[dependencies]
+petgraph = "0.8"

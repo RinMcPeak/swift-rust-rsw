@@ -24,3 +24,5 @@ print("Shared Size from Rust: \(square.width) x \(square.height), doubled: \(lar
 
 let lowest = lowestPoint(Landscape(), from: -2, to: 2, starts: 8)
 print("Lowest point, Swift's gradient and Rust's threads: \(describe(lowest))")
+
+askEveryWorkspaceQuestion()

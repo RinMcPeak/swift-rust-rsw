@@ -58,6 +58,7 @@ top-level Swift statements belong in `main.swift` or `main.swrs`.
     src/weather.swrs    a Swift enum and the Rust functions that take it
     src/shapes.swrs     a shared struct, a Swift protocol, a Rust struct and functions
     src/descent.swrs    Swift's compiler-made gradient driving Rust's parallel search
+    src/workspace.swrs  questions about a node graph: Apple's language model plus a Rust graph crate
     two-file-version/   the earlier form of the examples, as separate .swift and .rs files
     extras/             a variant of the descent example that builds with Xcode's toolchain alone
     generated/          the glue, rewritten when a signature changes
@@ -126,6 +127,42 @@ may be and still be folded into its Swift caller.
     Rust measured a rectangle covering 12.00 square metres. Large: true
     Shared Size from Rust: 4.0 x 4.0, doubled: 8.0 x 8.0
     Lowest point, Swift's gradient and Rust's threads: x = -1.3008, height = -3.5139
+
+## The workspace example
+
+`src/workspace.swrs` is the one where each language brings something the other
+cannot practically get.
+
+A small workspace is held as two structures: a tree of clusters that says where
+each node lives, and a directed graph of wires that says what feeds what. You
+ask about it in plain English.
+
+- Swift runs each question through Apple's on-device language model, which
+  reduces every word to its base form: "broke" becomes "break", "payments"
+  becomes "payment". The model ships with macOS and is reachable only through
+  Apple's frameworks.
+- Rust recognises the question and answers it with the `petgraph` crate:
+  what a change reaches, what a node depends on, the shortest route between
+  two nodes, and a valid build order. That half is ordinary portable Rust; it
+  also builds and runs on Linux.
+
+The printed "Swift heard" lines come from Apple's model, so their exact wording
+can differ between macOS versions. The first question only works because of
+it: without the model, "broke" never becomes "break" and Rust cannot tell what
+is being asked.
+
+    Q: What broke after the login changed?
+       Rust answers: a change to login reaches cart, checkout, payment, receipt, profile, menu
+    Q: Which nodes come before payments?
+       Rust answers: payment depends on catalog, login, cart, checkout
+    Q: Where does the cart live?
+       Rust answers: App > Store > Purchase > cart
+    Q: How do I get from the catalog to receipts?
+       Rust answers: catalog -> cart -> checkout -> payment -> receipt
+    Q: In what order should everything be built?
+       Rust answers: catalog, login, cart, checkout, payment, receipt, profile, menu
+
+The first build downloads `petgraph` from crates.io.
 
 ## The descent example
 
