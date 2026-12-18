@@ -1,0 +1,89 @@
+// Descent: finding the lowest point of a bumpy curve, each language doing what
+// it is best at.
+//
+//   swift   The compiler differentiates height(_:). Nobody writes the
+//           derivative by hand, and it is exact rather than estimated.
+//   rust    Many gradient descents run at once on scoped threads. The compiler
+//           proves the threads share the Swift value without a data race.
+//
+// A single descent only rolls into the nearest dip. The curve below has two,
+// so several descents start across the range and Rust keeps the deepest.
+
+--- shared
+
+struct Sample {
+    value: f64
+    slope: f64
+}
+
+struct Minimum {
+    x: f64
+    value: f64
+}
+
+--- swift
+
+import _Differentiation
+
+// @interop
+protocol Objective {
+    func sample(at x: Double) -> Sample
+}
+
+@differentiable(reverse)
+func height(_ x: Double) -> Double {
+    return x * x * x * x - 3 * x * x + x
+}
+
+struct Landscape: Objective {
+    func sample(at x: Double) -> Sample {
+        let (value, slope) = valueWithGradient(at: x, of: height)
+        return Sample(value: value, slope: slope)
+    }
+}
+
+--- rust
+
+use crate::{Minimum, Objective};
+use std::thread;
+
+const STEP_SIZE: f64 = 0.01;
+const FLAT_ENOUGH: f64 = 1e-9;
+const STEP_LIMIT: usize = 100_000;
+
+// @interop
+pub fn lowest_point(objective: &dyn Objective, from: f64, to: f64, starts: i32) -> Minimum {
+    thread::scope(|scope| {
+        let descents: Vec<_> = starting_points(from, to, starts)
+            .map(|start| scope.spawn(move || descend(objective, start)))
+            .collect();
+
+        descents
+            .into_iter()
+            .map(|descent| descent.join().expect("a descent panicked"))
+            .min_by(|one, other| one.value.total_cmp(&other.value))
+            .expect("at least one starting point")
+    })
+}
+
+// @interop
+pub fn describe(minimum: Minimum) -> String {
+    format!("x = {:.4}, height = {:.4}", minimum.x, minimum.value)
+}
+
+fn starting_points(from: f64, to: f64, starts: i32) -> impl Iterator<Item = f64> {
+    let gaps = (starts - 1).max(1) as f64;
+    (0..starts.max(1)).map(move |index| from + (to - from) * index as f64 / gaps)
+}
+
+fn descend(objective: &dyn Objective, start: f64) -> Minimum {
+    let mut x = start;
+    for _ in 0..STEP_LIMIT {
+        let here = objective.sample(x);
+        if here.slope.abs() < FLAT_ENOUGH {
+            break;
+        }
+        x -= STEP_SIZE * here.slope;
+    }
+    Minimum { x, value: objective.sample(x).value }
+}

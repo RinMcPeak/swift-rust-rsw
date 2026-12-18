@@ -77,8 +77,9 @@ parser. What can cross:
     String       returned by Rust, or as a Rust struct field: one copy
     &str         as a Rust parameter: Swift's own bytes are lent, no copy
     enums        payload-free, declared in Swift
-    protocols    declared in Swift, methods without parameters, taken by Rust
-                 functions as `&dyn Name`; the value is lent, not boxed
+    protocols    declared in Swift, taken by Rust functions as `&dyn Name`;
+                 the value is lent, not boxed, and Rust may call its methods
+                 from several threads
     structs      declared in Rust with pub fields, returned to Swift
 """
 
@@ -107,7 +108,8 @@ MARKER = r"//[ \t]*@interop[ \t]*\n\s*"
 MARKED = MARKER + r"(?:#\[[^\]]*\]\s*)*"
 
 Enum = namedtuple("Enum", "name cases")
-Method = namedtuple("Method", "name returns")
+Method = namedtuple("Method", "name parameters returns")
+MethodParameter = namedtuple("MethodParameter", "label name type")
 Protocol = namedtuple("Protocol", "name methods")
 Parameter = namedtuple("Parameter", "name type")
 Struct = namedtuple("Struct", "module name fields")
@@ -331,18 +333,31 @@ def protocols_marked_in(swift_file):
 
 
 def methods_required_by(protocol_body, protocol_name, swift_file):
-    methods = []
     requirement = r"func\s+(\w+)\s*\(([^)]*)\)\s*(?:->\s*(\w+))?"
-    for name, parameter_list, returns in re.findall(requirement, protocol_body):
-        if parameter_list.strip():
-            raise BuildError(
-                f"{relative(swift_file)}: {protocol_name}.{name} takes parameters; "
-                "protocol methods that cross the boundary cannot take any yet."
-            )
-        methods.append(Method(name, RUST_NAME_OF_SWIFT_TYPE.get(returns, returns or "()")))
+    methods = [
+        Method(name, method_parameters_in(parameter_list), rust_name_of(returns or "()"))
+        for name, parameter_list, returns in re.findall(requirement, protocol_body)
+    ]
     if not methods:
         raise BuildError(f"{relative(swift_file)}: protocol {protocol_name} requires no methods.")
     return methods
+
+
+def method_parameters_in(parameter_list):
+    """
+    Reads Swift parameters such as `at x: Double`, `_ x: Double` or `x: Double`.
+    The label is what a caller writes; it is None when Swift says `_`.
+    """
+    parameters = []
+    for parameter in filter(None, (p.strip() for p in parameter_list.split(","))):
+        names, type_name = (part.strip() for part in parameter.split(":", 1))
+        label, name = (names.split() * 2)[:2]
+        parameters.append(MethodParameter(None if label == "_" else label, name, rust_name_of(type_name)))
+    return parameters
+
+
+def rust_name_of(swift_type_name):
+    return RUST_NAME_OF_SWIFT_TYPE.get(swift_type_name, swift_type_name)
 
 
 def structs_marked_in(rust_file):
@@ -406,7 +421,10 @@ def check_types_are_supported(boundary):
             require(field.type, set(SCALARS), f"shared struct {struct.name}")
     for protocol in boundary.protocols:
         for method in protocol.methods:
-            require(method.returns, values | {"String", "()"}, f"protocol {protocol.name}, method {method.name}")
+            place = f"protocol {protocol.name}, method {method.name}"
+            for parameter in method.parameters:
+                require(parameter.type, values, place)
+            require(method.returns, values | {"String", "()"}, place)
     for struct in boundary.structs:
         for field in struct.fields:
             require(field.type, values | {"String"}, f"{struct.module}.rs, struct {struct.name}")
@@ -577,7 +595,8 @@ C_STRING_FUNCTIONS = [
 def c_method_table_for(protocol, boundary):
     """A borrowed Swift value behind a protocol: where it is, plus one C function per method."""
     methods = "".join(
-        f"    {c_type(method.returns, boundary)} (*{snake_case(method.name)})(const void *instance);\n"
+        f"    {c_type(method.returns, boundary)} (*{snake_case(method.name)})"
+        f"({c_method_parameters(method, boundary)});\n"
         for method in protocol.methods
     )
     return (
@@ -586,6 +605,11 @@ def c_method_table_for(protocol, boundary):
         f"{methods}"
         f"}} Interop{protocol.name};"
     )
+
+
+def c_method_parameters(method, boundary):
+    parameters = [f"{c_type(p.type, boundary)} {snake_case(p.name)}" for p in method.parameters]
+    return ", ".join(["const void *instance"] + parameters)
 
 
 def c_struct_named(name, fields, boundary):
@@ -663,27 +687,43 @@ def rust_trait_for(protocol, boundary):
     The Swift protocol becomes a Rust trait. Interop<Name> is a Swift value on
     loan for the length of one call: it implements the trait by calling back
     into Swift, and owns nothing.
+
+    The trait is Sync so Rust may call the value from several threads during
+    that call. Nothing checks this on the Swift side: a conforming type has to
+    tolerate concurrent calls, which any type without mutable state does.
     """
     carrier = f"Interop{protocol.name}"
     requirements = "".join(
-        f"    fn {snake_case(m.name)}(&self){rust_arrow(m.returns)};\n" for m in protocol.methods
+        f"    fn {snake_case(m.name)}({rust_method_parameters(m)}){rust_arrow(m.returns)};\n"
+        for m in protocol.methods
     )
     table = "".join(
-        f'    {snake_case(m.name)}: extern "C" fn(*const c_void)'
+        f'    {snake_case(m.name)}: extern "C" fn({rust_method_table_types(m, boundary)})'
         f"{rust_arrow(rust_type_at_boundary(m.returns, boundary))},\n"
         for m in protocol.methods
     )
     calls = "".join(rust_call_into_swift(m, boundary) for m in protocol.methods)
     return (
         f"/// Mirror of the Swift protocol `{protocol.name}`.\n"
-        f"pub trait {protocol.name} {{\n{requirements}}}\n\n"
+        f"pub trait {protocol.name}: Sync {{\n{requirements}}}\n\n"
         "#[repr(C)]\n"
         f"pub struct {carrier} {{\n"
         "    interop_instance: *const c_void,\n"
         f"{table}"
         "}\n\n"
+        f"unsafe impl Sync for {carrier} {{}}\n\n"
         f"impl {protocol.name} for {carrier} {{\n{calls}}}"
     )
+
+
+def rust_method_parameters(method):
+    parameters = [f"{snake_case(p.name)}: {p.type}" for p in method.parameters]
+    return ", ".join(["&self"] + parameters)
+
+
+def rust_method_table_types(method, boundary):
+    types = [rust_type_at_boundary(p.type, boundary) for p in method.parameters]
+    return ", ".join(["*const c_void"] + types)
 
 
 def rust_arrow(type_name):
@@ -692,13 +732,17 @@ def rust_arrow(type_name):
 
 def rust_call_into_swift(method, boundary):
     name = snake_case(method.name)
-    call = f"(self.{name})(self.interop_instance)"
+    arguments = ", ".join(
+        ["self.interop_instance"]
+        + [rust_value_leaving(snake_case(p.name), p.type, boundary) for p in method.parameters]
+    )
+    call = f"(self.{name})({arguments})"
     if method.returns == "String":
         call = f"{call}.into_string()"
     elif is_enum(method.returns, boundary):
         call = f"{method.returns}::from_interop({call})"
     return (
-        f"    fn {name}(&self){rust_arrow(method.returns)} {{\n"
+        f"    fn {name}({rust_method_parameters(method)}){rust_arrow(method.returns)} {{\n"
         f"        {call}\n"
         "    }\n"
     )
@@ -888,8 +932,7 @@ def swift_handle_for(protocol, boundary):
     """
     name = protocol.name
     methods = ",\n".join(
-        f"        {snake_case(m.name)}: {{ instance in {swift_answer_for(m, name, boundary)} }}"
-        for m in protocol.methods
+        f"        {snake_case(m.name)}: {swift_answer_for(m, name, boundary)}" for m in protocol.methods
     )
     return (
         f"private func interopHandle(at value: UnsafePointer<any {name}>) -> Interop{name} {{\n"
@@ -902,13 +945,19 @@ def swift_handle_for(protocol, boundary):
 
 
 def swift_answer_for(method, protocol_name, boundary):
+    """The closure Rust calls for one protocol method: find the value, call it, convert the answer."""
+    received = ", ".join(["instance"] + [p.name for p in method.parameters])
+    arguments = ", ".join(
+        (f"{p.label}: " if p.label else "") + swift_value_arriving(p.name, p.type, boundary)
+        for p in method.parameters
+    )
     value = f"instance!.assumingMemoryBound(to: (any {protocol_name}).self).pointee"
-    answer = f"{value}.{method.name}()"
+    answer = f"{value}.{method.name}({arguments})"
     if method.returns == "String":
-        return f"rustString(copying: {answer})"
-    if is_enum(method.returns, boundary):
-        return f"{answer}.interopRaw"
-    return answer
+        answer = f"rustString(copying: {answer})"
+    elif is_enum(method.returns, boundary):
+        answer = f"{answer}.interopRaw"
+    return f"{{ {received} in {answer} }}"
 
 
 def swift_mirror_of(struct, boundary):

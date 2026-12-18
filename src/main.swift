@@ -21,3 +21,6 @@ for shape in shapes {
 let square = squareMatching(Rectangle(width: 2, height: 8))
 let larger = doubled(square)
 print("Shared Size from Rust: \(square.width) x \(square.height), doubled: \(larger.width) x \(larger.height)")
+
+let lowest = lowestPoint(Landscape(), from: -2, to: 2, starts: 8)
+print("Lowest point, Swift's gradient and Rust's threads: \(describe(lowest))")

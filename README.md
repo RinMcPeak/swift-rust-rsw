@@ -57,6 +57,7 @@ top-level Swift statements belong in `main.swift` or `main.swrs`.
     src/main.swift      program entry point, plain Swift
     src/weather.swrs    a Swift enum and the Rust functions that take it
     src/shapes.swrs     a shared struct, a Swift protocol, a Rust struct and functions
+    src/descent.swrs    Swift's compiler-made gradient driving Rust's parallel search
     two-file-version/   the earlier form of the examples, as separate .swift and .rs files
     generated/          the glue, rewritten when a signature changes
     .build/             slices, compiler output and the linked programs
@@ -117,6 +118,17 @@ may be and still be folded into its Swift caller.
     Rust measured a circle covering 3.14 square metres. Large: false
     Rust measured a rectangle covering 12.00 square metres. Large: true
     Shared Size from Rust: 4.0 x 4.0, doubled: 8.0 x 8.0
+    Lowest point, Swift's gradient and Rust's threads: x = -1.3008, height = -3.5139
+
+## The descent example
+
+`src/descent.swrs` finds the lowest point of `x⁴ − 3x² + x`, a curve with two
+dips. Swift marks the function `@differentiable`, so the compiler produces its
+exact derivative. Rust runs eight gradient descents at once on scoped threads,
+each asking Swift for the height and slope where it stands, and keeps the
+deepest result. It needs the `_Differentiation` module of the Swift toolchain;
+if swiftc reports that module missing, remove `src/descent.swrs` and the last
+two lines of `src/main.swift`.
 
 ## Limits of the prototype
 
@@ -125,8 +137,9 @@ Signatures are read with regular expressions, not a real parser.
 - A section marker inside a multi-line string would be taken for a marker.
 - Shared structs hold scalars only, and their field names are used as written
   in both languages.
-- Protocols: methods take no parameters, and Rust may use the value only for
-  the length of the call. Protocols with Self or associated-type requirements
-  (Hashable, Equatable) cannot be mirrored this way.
+- Protocols: Rust may use the value only for the length of the call, and may
+  call it from several threads in that time. Nothing checks that the Swift type
+  tolerates this; one without mutable state does. Protocols with Self or
+  associated-type requirements (Hashable, Equatable) cannot be mirrored this way.
 - Swift starts every call; Rust reaches Swift only through protocol methods.
 - Editors do not know `.swrs`, so there is no highlighting or completion yet.
