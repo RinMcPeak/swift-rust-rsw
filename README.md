@@ -10,6 +10,32 @@ and `.rs` files side by side under `src/`, then run one command.
 
 Needs `swiftc` (Xcode or its command line tools), `cargo` and `python3`.
 
+## Glue that disappears
+
+    ./build run --merged
+
+The C shims are a compile-time contract. With `--merged`, swiftc and rustc both
+stop at LLVM bitcode, and rust-lld (shipped inside the Rust toolchain) optimizes
+the two as one program, inlines across the boundary and strips the shims that
+are no longer called. The result is `.build/interop_demo-merged`.
+
+Every build ends with a count of what is left of the glue in the binary:
+
+    [ glue] left in the binary: 4 shim functions, 3 calls to them    plain
+    [ glue] left in the binary: 0 shim functions, 0 calls to them    merged
+
+What does not disappear is the work the contract implies: a String crossing the
+boundary is still copied, and a protocol value is still boxed for the call.
+
+swiftc marks its functions with a stack-probe attribute that only Apple's LLVM
+implements on arm64, and rust-lld aborts on it. The tool renames that attribute
+inside Swift's bitcode so it is ignored; Swift functions in the merged binary
+therefore do not probe the stack before using a very large frame.
+
+rust-lld's LLVM must be at least as new as the one inside swiftc, since it has
+to read Swift's bitcode. The two inlining limits at the top of `build` decide
+how large a Rust function may be and still be folded into its Swift caller.
+
 ## Layout
 
     build                     the build tool

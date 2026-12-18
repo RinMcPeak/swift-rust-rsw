@@ -7,6 +7,10 @@ One build for Swift and Rust.
     ./build watch    rebuild and rerun whenever a file under src/ changes
     ./build clean    remove .build/ and generated/
 
+Add --merged to build, run or watch for the build where the glue disappears:
+
+    ./build run --merged
+
 How the two languages meet
 --------------------------
 The C ABI is the one calling convention both compilers speak natively, so the
@@ -21,6 +25,19 @@ Mark what should cross the boundary with a `// @interop` line directly above it:
     Swift   protocol  mirrored into Rust as a trait; Rust calls the Swift methods
     Rust    pub struct  mirrored into Swift as a struct
     Rust    pub fn    callable from Swift
+
+Glue that disappears (--merged)
+-------------------------------
+The C shims are a compile-time contract, not something the program has to pay
+for at run time. Both compilers lower to LLVM bitcode, so with --merged neither
+one produces machine code. The linker receives bitcode from both languages,
+optimizes it as one program and inlines across the boundary; shims that were
+inlined everywhere are then stripped. Every build ends by counting what is left
+of the glue in the binary, so the two modes can be compared.
+
+The linker for this is rust-lld, which ships inside the Rust toolchain. Its
+LLVM is the one rustc used, and it must be at least as new as the LLVM inside
+swiftc to read Swift's bitcode.
 
 Only the *signatures* of marked items feed the glue. Editing a function body
 recompiles that language; editing a signature also regenerates the glue.
@@ -50,7 +67,8 @@ PROJECT = Path(__file__).resolve().parent
 SOURCES = PROJECT / "src"
 GENERATED = PROJECT / "generated"
 BUILD = PROJECT / ".build"
-RUST_TARGET = BUILD / "rust"
+LINKER_FOLDER = BUILD / "linker"
+SWIFT_BITCODE = BUILD / "merged" / "swift.o"
 SIGNATURE_FILE = GENERATED / ".signature"
 MARKER = r"//[ \t]*@interop[ \t]*\n\s*"
 
@@ -63,6 +81,15 @@ Parameter = namedtuple("Parameter", "name type")
 Struct = namedtuple("Struct", "module name fields")
 Function = namedtuple("Function", "module name parameters returns")
 Boundary = namedtuple("Boundary", "enums protocols structs functions rust_modules")
+
+
+# ---------------------------------------------------------------------------
+# How eagerly the merged build inlines across the boundary. LLVM's defaults
+# (100 and 225) leave larger Rust functions as ordinary direct calls; these
+# values ask it to fold them into their Swift callers as well.
+# ---------------------------------------------------------------------------
+CROSS_LANGUAGE_IMPORT_LIMIT = 1000
+CROSS_LANGUAGE_INLINE_THRESHOLD = 2000
 
 
 class BuildError(Exception):
@@ -716,8 +743,13 @@ def crate_name():
     return re.search(r'^name\s*=\s*"([^"]+)"', manifest, re.MULTILINE).group(1).replace("-", "_")
 
 
-def program_path():
-    return BUILD / crate_name()
+def program_path(merged):
+    return BUILD / (f"{crate_name()}-merged" if merged else crate_name())
+
+
+def rust_target(merged):
+    """Each mode keeps its own Rust output, so switching modes never forces a full rebuild."""
+    return BUILD / ("rust-merged" if merged else "rust")
 
 
 def tool_named(name):
@@ -728,43 +760,206 @@ def tool_named(name):
     return found
 
 
-def compile_rust():
-    announce("rust", "cargo build --release")
-    run_tool([
+def compile_rust(merged):
+    announce("rust", "cargo build --release" + (", emitting LLVM bitcode" if merged else ""))
+    command = [
         tool_named("cargo"), "build", "--release", "--quiet",
         "--manifest-path", str(PROJECT / "Cargo.toml"),
-        "--target-dir", str(RUST_TARGET),
-    ])
+        "--target-dir", str(rust_target(merged)),
+    ]
+    run_tool(command, environment_for_rust(merged))
 
 
-def compile_swift_and_link():
-    announce("swift", f"swiftc and link -> {relative(program_path())}")
-    run_tool([
-        tool_named("swiftc"),
+def environment_for_rust(merged):
+    """
+    linker-plugin-lto makes rustc stop at bitcode and leave code generation to
+    the linker. Cargo separates encoded flags with the unit separator, 0x1f.
+    """
+    environment = dict(os.environ)
+    if merged:
+        environment["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(["-Clinker-plugin-lto", "-Ccodegen-units=1"])
+    return environment
+
+
+def swift_inputs():
+    return [
         *map(str, swift_files()), str(GENERATED / "Glue.swift"),
         "-import-objc-header", str(GENERATED / "glue.h"),
-        "-L", str(RUST_TARGET / "release"), f"-l{crate_name()}",
-        "-o", str(program_path()),
+    ]
+
+
+def rust_library_arguments(merged):
+    return ["-L", str(rust_target(merged) / "release"), f"-l{crate_name()}"]
+
+
+def compile_swift_and_link(merged):
+    if merged:
+        compile_swift_to_bitcode()
+        make_readable_by_rust_lld(SWIFT_BITCODE)
+        link_bitcode_into_program()
+    else:
+        announce("swift", f"swiftc and link -> {relative(program_path(merged))}")
+        run_tool([
+            tool_named("swiftc"), *swift_inputs(), *rust_library_arguments(merged),
+            "-o", str(program_path(merged)),
+        ])
+
+
+def compile_swift_to_bitcode():
+    """With -lto, the "object file" swiftc writes is LLVM bitcode, one for the whole module."""
+    announce("swift", f"swiftc to LLVM bitcode -> {relative(SWIFT_BITCODE)}")
+    SWIFT_BITCODE.parent.mkdir(parents=True, exist_ok=True)
+    run_tool([
+        tool_named("swiftc"), *swift_inputs(),
+        "-O", "-whole-module-optimization", "-lto=llvm-thin",
+        "-module-name", "Program",
+        "-c", "-o", str(SWIFT_BITCODE),
     ])
 
 
-def run_tool(command):
-    if subprocess.run(command, cwd=PROJECT).returncode != 0:
+def link_bitcode_into_program():
+    announce("link", f"rust-lld merges both languages -> {relative(program_path(True))}")
+    command = [
+        tool_named("swiftc"), str(SWIFT_BITCODE), *rust_library_arguments(True),
+        "-lto=llvm-thin", "-use-ld=lld", *linker_arguments(),
+        "-o", str(program_path(True)),
+    ]
+    run_tool(command, environment_with_rust_lld())
+
+
+def linker_arguments():
+    """Strip what ends up unused, and tell LLVM how far to inline across the boundary."""
+    strip_unused = "--gc-sections" if sys.platform.startswith("linux") else "-dead_strip"
+    llvm_options = [
+        f"-import-instr-limit={CROSS_LANGUAGE_IMPORT_LIMIT}",
+        f"-inline-threshold={CROSS_LANGUAGE_INLINE_THRESHOLD}",
+    ]
+    arguments = ["-Xlinker", strip_unused]
+    for option in llvm_options:
+        arguments += ["-Xlinker", "-mllvm", "-Xlinker", option]
+    return arguments
+
+
+# ---------------------------------------------------------------------------
+# Making Apple's bitcode acceptable to upstream LLVM
+#
+# swiftc marks its functions "probe-stack"="__chkstk_darwin". Apple's LLVM
+# implements that on arm64; the upstream LLVM inside rust-lld aborts on it with
+# "Unsupported stack probing method". No tool that ships with either compiler
+# can edit an attribute, so the attribute's *name* is changed in place, by one
+# letter, to a name LLVM does not know and therefore ignores.
+#
+# The cost: Swift functions in the merged binary do not probe the stack before
+# using a very large frame. Rust functions keep their own probing.
+#
+# Attribute strings are not stored as bytes. Each character is a VBR6 number
+# (6-bit chunks, low bits first, top bit of a chunk meaning "more follows") at
+# an arbitrary bit offset, so the search runs over the file as a string of bits.
+# ---------------------------------------------------------------------------
+BITS_OF_BYTE = [format(byte, "08b")[::-1] for byte in range(256)]
+
+
+def make_readable_by_rust_lld(bitcode_file):
+    bits = "".join(BITS_OF_BYTE[byte] for byte in bitcode_file.read_bytes())
+    apple_probe = attribute_bits("probe-stack", value_starting="_")
+    ignored_name = attribute_bits("probe-stacx", value_starting="_")
+    found = bits.count(apple_probe)
+    if found:
+        bitcode_file.write_bytes(bytes_from(bits.replace(apple_probe, ignored_name)))
+    announce("swift", f"neutralised {found} Apple-only stack probe attribute(s) in the bitcode")
+
+
+def attribute_bits(name, value_starting):
+    """The bits of a string attribute's name, its terminating zero, and the start of its value."""
+    return "".join(vbr6(ord(character)) for character in name) + vbr6(0) + vbr6(ord(value_starting))
+
+
+def vbr6(number):
+    chunks = ""
+    while True:
+        chunk, number = number & 0b11111, number >> 5
+        more_follows = 0b100000 if number else 0
+        chunks += format(chunk | more_follows, "06b")[::-1]
+        if not number:
+            return chunks
+
+
+def bytes_from(bits):
+    return bytes(int(bits[start:start + 8][::-1], 2) for start in range(0, len(bits), 8))
+
+
+def environment_with_rust_lld():
+    """
+    `-use-ld=lld` makes the linker driver look on PATH for ld64.lld (macOS) or
+    ld.lld (Linux). rust-lld is that linker under another name, so it is linked
+    into a folder of its own under both names and that folder goes first on PATH.
+    """
+    LINKER_FOLDER.mkdir(parents=True, exist_ok=True)
+    for name in ("ld64.lld", "ld.lld"):
+        link = LINKER_FOLDER / name
+        if not link.is_symlink():
+            link.symlink_to(rust_lld())
+    environment = dict(os.environ)
+    environment["PATH"] = f"{LINKER_FOLDER}{os.pathsep}{environment.get('PATH', '')}"
+    return environment
+
+
+def rust_lld():
+    sysroot = subprocess.run(
+        [tool_named("rustc"), "--print", "sysroot"], capture_output=True, text=True
+    ).stdout.strip()
+    candidates = sorted(Path(sysroot).glob("lib/rustlib/*/bin/rust-lld"))
+    if not candidates:
+        raise BuildError(f"rust-lld was not found under {sysroot}; the merged build needs it.")
+    return candidates[0]
+
+
+def run_tool(command, environment=None):
+    if subprocess.run(command, cwd=PROJECT, env=environment).returncode != 0:
         raise BuildError(f"{Path(command[0]).name} failed; see its output above.")
 
 
-def build():
+def build(merged):
     started = time.time()
     BUILD.mkdir(exist_ok=True)
     regenerate_glue_if_signatures_changed(read_boundary())
-    compile_rust()
-    compile_swift_and_link()
+    compile_rust(merged)
+    compile_swift_and_link(merged)
+    report_glue_left_in(program_path(merged))
     announce("done", f"{time.time() - started:.1f}s")
 
 
-def run_program():
-    announce("run", relative(program_path()))
-    subprocess.run([str(program_path())])
+def run_program(merged):
+    announce("run", relative(program_path(merged)))
+    subprocess.run([str(program_path(merged))])
+
+
+# ===========================================================================
+# Measuring what is left of the glue
+# ===========================================================================
+
+def report_glue_left_in(program):
+    """
+    Two numbers describe the glue in a linked binary: how many shim functions
+    still exist in it, and how many call instructions still jump to one.
+    Both at zero means the boundary was inlined away entirely.
+    """
+    symbols = output_of(["nm", str(program)])
+    disassembly = output_of(["objdump", "-d", "--no-show-raw-insn", str(program)])
+    if symbols is None or disassembly is None:
+        announce("glue", "nm or objdump unavailable, skipping the check of the binary")
+        return
+    shims = set(re.findall(r"\s[Tt]\s+(_?interop_\w+)", symbols))
+    calls = re.findall(r"\b(?:callq?|bl?)\s.*<_?interop_\w+>", disassembly)
+    size = program.stat().st_size // 1024
+    announce("glue", f"left in the binary: {len(shims)} shim functions, {len(calls)} calls to them ({size} KB)")
+
+
+def output_of(command):
+    if not shutil.which(command[0]):
+        return None
+    result = subprocess.run(command, capture_output=True, text=True)
+    return result.stdout if result.returncode == 0 else None
 
 
 # ===========================================================================
@@ -776,16 +971,16 @@ def snapshot_of_sources():
     return {file: file.stat().st_mtime for file in watched if file.exists()}
 
 
-def build_and_run_reporting_errors():
+def build_and_run_reporting_errors(merged):
     try:
-        build()
-        run_program()
+        build(merged)
+        run_program(merged)
     except BuildError as error:
         announce("error", str(error))
 
 
-def watch():
-    build_and_run_reporting_errors()
+def watch(merged):
+    build_and_run_reporting_errors(merged)
     seen = snapshot_of_sources()
     announce("watch", "waiting for changes under src/ (Ctrl-C to stop)")
     while True:
@@ -793,7 +988,7 @@ def watch():
         current = snapshot_of_sources()
         if current != seen:
             seen = current
-            build_and_run_reporting_errors()
+            build_and_run_reporting_errors(merged)
             announce("watch", "waiting for changes under src/ (Ctrl-C to stop)")
 
 
@@ -821,15 +1016,17 @@ def announce(stage, message):
 
 
 def main(arguments):
-    command = arguments[0] if arguments else "build"
+    merged = "--merged" in arguments
+    commands = [argument for argument in arguments if argument != "--merged"]
+    command = commands[0] if commands else "build"
     try:
         if command == "build":
-            build()
+            build(merged)
         elif command == "run":
-            build()
-            run_program()
+            build(merged)
+            run_program(merged)
         elif command == "watch":
-            watch()
+            watch(merged)
         elif command == "clean":
             clean()
         else:
