@@ -1,0 +1,34 @@
+// Weather: an enum owned by Swift, and the Rust functions that consume it.
+// The @interop marker is what sends a declaration across to the other language.
+
+--- swift
+
+// @interop
+enum Weather: CaseIterable {
+    case sunny
+    case rainy
+    case snowy
+}
+
+--- rust
+
+use crate::Weather;
+
+// @interop
+pub fn typical_celsius(weather: Weather) -> i32 {
+    match weather {
+        Weather::Sunny => 24,
+        Weather::Rainy => 12,
+        Weather::Snowy => -6,
+    }
+}
+
+// @interop
+pub fn advice_for(weather: Weather) -> String {
+    let advice = match weather {
+        Weather::Sunny => "wear sunglasses",
+        Weather::Rainy => "bring an umbrella",
+        Weather::Snowy => "find your warmest boots",
+    };
+    format!("{advice} ({weather:?} received from Swift)")
+}

@@ -1,9 +1,8 @@
 /*
- Entry point of the linked program.
+ Entry point of the linked program, as a plain Swift file.
 
- Swift to Rust: the Weather enum and any value conforming to the Shape protocol.
- Rust to Swift: the ShapeReport struct, and every Rust function called below.
- The generated glue makes each of them look native on the side that uses it.
+ Everything it uses is declared in the .swrs files beside it: the Swift half of
+ each is visible here directly, the Rust half arrives through the generated glue.
 */
 
 for weather in Weather.allCases {
@@ -15,6 +14,10 @@ for weather in Weather.allCases {
 let shapes: [any Shape] = [Circle(radius: 1), Rectangle(width: 3, height: 4)]
 
 for shape in shapes {
-    let report = measure(shape)
+    let report = measure(shape, unit: "metres")
     print("Rust measured \(report.summary). Large: \(report.isLarge)")
 }
+
+let square = squareMatching(Rectangle(width: 2, height: 8))
+let larger = doubled(square)
+print("Shared Size from Rust: \(square.width) x \(square.height), doubled: \(larger.width) x \(larger.height)")

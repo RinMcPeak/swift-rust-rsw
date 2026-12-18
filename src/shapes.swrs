@@ -1,0 +1,79 @@
+// Shapes: every way data crosses, in one file.
+//
+//   shared   Size is declared once and has one layout in both languages.
+//   swift    Shape is a protocol; Rust calls its methods on any conforming value.
+//   rust     ShapeReport is a Rust struct that Swift reads.
+
+--- shared
+
+struct Size {
+    width: f64
+    height: f64
+}
+
+--- swift
+
+// @interop
+protocol Shape {
+    func name() -> String
+    func area() -> Double
+}
+
+struct Circle: Shape {
+    let radius: Double
+
+    func name() -> String {
+        return "circle"
+    }
+
+    func area() -> Double {
+        return Double.pi * radius * radius
+    }
+}
+
+struct Rectangle: Shape {
+    let width: Double
+    let height: Double
+
+    func name() -> String {
+        return "rectangle"
+    }
+
+    func area() -> Double {
+        return width * height
+    }
+}
+
+--- rust
+
+use crate::{Shape, Size};
+
+const LARGE_FROM_AREA: f64 = 10.0;
+
+// @interop
+pub struct ShapeReport {
+    pub summary: String,
+    pub area: f64,
+    pub is_large: bool,
+}
+
+// @interop
+pub fn measure(shape: &dyn Shape, unit: &str) -> ShapeReport {
+    let area = shape.area();
+    ShapeReport {
+        summary: format!("a {} covering {:.2} square {}", shape.name(), area, unit),
+        area,
+        is_large: area > LARGE_FROM_AREA,
+    }
+}
+
+// @interop
+pub fn square_matching(shape: &dyn Shape) -> Size {
+    let side = shape.area().sqrt();
+    Size { width: side, height: side }
+}
+
+// @interop
+pub fn doubled(size: Size) -> Size {
+    Size { width: size.width * 2.0, height: size.height * 2.0 }
+}
