@@ -1,9 +1,9 @@
 id = "rsw"
 name = "RSW"
-version = "0.0.1"
+version = "0.0.2"
 schema_version = 1
 authors = ["Rin McPeak"]
-description = "Syntax highlighting for .rsw files, which hold Swift and Rust side by side."
+description = "Highlighting, squiggles and completions for .rsw files, which hold Swift and Rust side by side."
 repository = "https://github.com/RinMcPeak/swift-rust-rsw"
 
 # The grammar lives in this repository, in tree-sitter-rsw/. Zed fetches it at
@@ -13,3 +13,9 @@ repository = "https://github.com/RinMcPeak/swift-rust-rsw"
 repository = "https://github.com/RinMcPeak/swift-rust-rsw"
 rev = "e978ecf92f8512a5cf81a0ef0f6b895070f3924e"
 path = "tree-sitter-rsw"
+
+# Squiggles and completions come from rsw-lsp, which is installed separately:
+# cargo install --path lsp
+[language_servers.rsw-lsp]
+name = "rsw-lsp"
+languages = ["RSW"]

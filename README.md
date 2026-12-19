@@ -78,11 +78,16 @@ A project keeps what the tool makes for it beside its own sources:
 
 ## Editor support
 
-`editors/zed/` is an extension for [Zed](https://zed.dev) that colours a `.rsw`
-file: the Swift and Rust sections each by their own grammar, and the markers and
-shared sections by the grammar in `tree-sitter-rsw/`. To use it, run
-`zed: install dev extension` in Zed and choose the `editors/zed` folder. The
-Swift sections need Zed's Swift extension installed as well.
+`editors/zed/` is an extension for [Zed](https://zed.dev). It colours a `.rsw`
+file, the Swift and Rust sections each by their own grammar and the markers and
+shared sections by the grammar in `tree-sitter-rsw/`. It also starts the
+language server in `lsp/`, which underlines problems and completes the names
+that cross between the two languages.
+
+    cargo install --path lsp
+
+Then run `zed: install dev extension` in Zed and choose the `editors/zed`
+folder. The Swift sections need Zed's Swift extension installed as well.
 
 ## What crosses, and what it costs
 

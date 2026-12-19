@@ -1,0 +1,14 @@
+# The part of the Zed extension that is code: it tells Zed how to start the
+# language server. Zed compiles it to WebAssembly when the extension is installed.
+[package]
+name = "zed-rsw"
+version = "0.0.2"
+edition = "2021"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+zed_extension_api = "0.7.0"
