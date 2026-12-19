@@ -288,9 +288,14 @@ def combined_file_behind(slice_file):
 
 
 def naming_combined_files(compiler_output):
-    """Rewrites paths of Rust slices in cargo's output to the .rsw files they came from."""
-    slice_reference = re.compile(r"[\w./-]*" + re.escape(relative(SLICES)) + r"/([\w./-]+?)\.rs\b")
-    return slice_reference.sub(lambda found: f"src/{found.group(1)}.rsw", compiler_output)
+    """
+    Rewrites paths of Rust slices in cargo's output to the .rsw files they came
+    from. cargo runs in the project folder and spells its paths from there; the
+    .rsw file is named from where the tool was run, like every other path.
+    """
+    slices_as_cargo_spells_them = os.path.relpath(SLICES, PROJECT)
+    slice_reference = re.compile(r"[\w./-]*" + re.escape(slices_as_cargo_spells_them) + r"/([\w./-]+?)\.rs\b")
+    return slice_reference.sub(lambda found: relative(SOURCES / f"{found.group(1)}.rsw"), compiler_output)
 
 
 def read_boundary():
