@@ -1,0 +1,15 @@
+id = "rsw"
+name = "RSW"
+version = "0.0.1"
+schema_version = 1
+authors = ["Rin McPeak"]
+description = "Syntax highlighting for .rsw files, which hold Swift and Rust side by side."
+repository = "https://github.com/RinMcPeak/swift-rust-rsw"
+
+# The grammar lives in this repository, in tree-sitter-rsw/. Zed fetches it at
+# the commit named here, so a change to the grammar reaches Zed only once that
+# change is pushed and this line names its commit.
+[grammars.rsw]
+repository = "https://github.com/RinMcPeak/swift-rust-rsw"
+rev = "e978ecf92f8512a5cf81a0ef0f6b895070f3924e"
+path = "tree-sitter-rsw"

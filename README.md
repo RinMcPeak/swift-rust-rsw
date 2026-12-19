@@ -65,6 +65,8 @@ top-level Swift statements belong in `main.swift` or `main.rsw`.
     scanner/            the part of the tool that reads your sources, in Rust
     examples/           one small project per idea; see examples/README.md
     comparison/         timing the same calls through this tool, BoltFFI and UniFFI
+    tree-sitter-rsw/    a grammar for .rsw files
+    editors/zed/        syntax highlighting for the Zed editor
 
 A project keeps what the tool makes for it beside its own sources:
 
@@ -72,6 +74,14 @@ A project keeps what the tool makes for it beside its own sources:
     src/                .rsw files, and plain .swift and .rs files if you like
     generated/          the glue, rewritten when a signature changes
     .build/             slices, compiler output and the linked programs
+
+## Editor support
+
+`editors/zed/` is an extension for [Zed](https://zed.dev) that colours a `.rsw`
+file: the Swift and Rust sections each by their own grammar, and the markers and
+shared sections by the grammar in `tree-sitter-rsw/`. To use it, run
+`zed: install dev extension` in Zed and choose the `editors/zed` folder. The
+Swift sections need Zed's Swift extension installed as well.
 
 ## What crosses, and what it costs
 
