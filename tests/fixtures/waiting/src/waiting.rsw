@@ -1,0 +1,277 @@
+// One of every way an awaited call can go: ready at once, woken while it is
+// still being polled, woken later from another thread, failing, and cancelled.
+// Nothing here is meant as an example to learn from; each declaration is
+// present because the glue treats its kind differently from the others.
+
+--- shared
+
+struct Point {
+    x: f64
+    y: f64
+}
+
+--- swift
+
+// @interop
+enum MathError: Error {
+    case divideByZero
+}
+
+// @interop
+protocol Listener {
+    func changed(_ value: Int32)
+}
+
+final class Heard: Listener {
+    var total = 0
+
+    func changed(_ value: Int32) {
+        total += Int(value)
+    }
+}
+
+--- rust
+
+use crate::{Listener, MathError, Point};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+/* Finishes only after another thread has slept and woken it. */
+struct After {
+    done: Arc<AtomicBool>,
+    started: bool,
+    milliseconds: u64,
+}
+
+fn after(milliseconds: i64) -> After {
+    After { done: Arc::new(AtomicBool::new(false)), started: false, milliseconds: milliseconds as u64 }
+}
+
+impl Future for After {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+        if self.done.load(Ordering::SeqCst) {
+            return Poll::Ready(());
+        }
+        if !self.started {
+            self.started = true;
+            let (done, waker, milliseconds) = (self.done.clone(), context.waker().clone(), self.milliseconds);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(milliseconds));
+                done.store(true, Ordering::SeqCst);
+                waker.wake();
+            });
+        }
+        Poll::Pending
+    }
+}
+
+/* Asks to be woken before it has even said it is waiting, a number of times over. */
+struct WakesItself {
+    times_left: u32,
+}
+
+impl Future for WakesItself {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+        if self.times_left == 0 {
+            return Poll::Ready(());
+        }
+        self.times_left -= 1;
+        context.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+static GUARDS_MADE: AtomicI64 = AtomicI64::new(0);
+static ABANDONED: AtomicI64 = AtomicI64::new(0);
+static COUNTERS_DROPPED: AtomicI64 = AtomicI64::new(0);
+
+/* Counts itself as abandoned if it is dropped before the work it guards is done. */
+struct Guard {
+    done: bool,
+}
+
+impl Guard {
+    fn new() -> Guard {
+        GUARDS_MADE.fetch_add(1, Ordering::SeqCst);
+        Guard { done: false }
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if !self.done {
+            ABANDONED.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+// @interop
+pub struct Reading {
+    pub label: String,
+    pub value: f64,
+}
+
+// @interop object
+pub struct Counter {
+    value: AtomicI64,
+}
+
+impl Drop for Counter {
+    fn drop(&mut self) {
+        COUNTERS_DROPPED.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Counter {
+    // @interop
+    pub fn new() -> Self {
+        Counter { value: AtomicI64::new(0) }
+    }
+
+    // @interop
+    pub fn add(&self, amount: i64) -> i64 {
+        self.value.fetch_add(amount, Ordering::SeqCst) + amount
+    }
+
+    // @interop
+    pub async fn add_later(&self, amount: i64, name: &str) -> i64 {
+        after(30).await;
+        self.add(amount + name.len() as i64)
+    }
+
+    // @interop
+    pub async fn add_slowly(&self, amount: i64, milliseconds: i64) -> Result<i64, String> {
+        after(milliseconds).await;
+        Ok(self.add(amount))
+    }
+}
+
+/* How many guarded calls have begun to run. A call that has begun can be cancelled part-way. */
+// @interop
+pub fn guarded_calls_begun() -> i64 {
+    GUARDS_MADE.load(Ordering::SeqCst)
+}
+
+// @interop
+pub fn abandoned() -> i64 {
+    ABANDONED.load(Ordering::SeqCst)
+}
+
+// @interop
+pub fn counters_dropped() -> i64 {
+    COUNTERS_DROPPED.load(Ordering::SeqCst)
+}
+
+// @interop
+pub async fn add_now(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+// @interop
+pub async fn add_after_yields(a: i32, b: i32) -> i32 {
+    WakesItself { times_left: 5 }.await;
+    a + b
+}
+
+// @interop
+pub async fn raced(a: i32) -> i32 {
+    after(0).await;
+    WakesItself { times_left: 1 }.await;
+    after(0).await;
+    a * 2
+}
+
+// @interop
+pub async fn greet_later(name: &str) -> String {
+    after(20).await;
+    format!("Hello, {name}!")
+}
+
+// @interop
+pub async fn length_later(points: &[Point]) -> f64 {
+    after(10).await;
+    points.iter().map(|point| (point.x * point.x + point.y * point.y).sqrt()).sum()
+}
+
+// @interop
+pub async fn points_later(count: i32) -> Vec<Point> {
+    WakesItself { times_left: 2 }.await;
+    (0..count).map(|index| Point { x: index as f64, y: 1.0 }).collect()
+}
+
+// @interop
+pub async fn middle_later(a: Point, b: Point) -> Point {
+    after(5).await;
+    Point { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0 }
+}
+
+// @interop
+pub async fn reading_later(value: f64) -> Reading {
+    after(5).await;
+    Reading { label: format!("r{value}"), value }
+}
+
+// @interop
+pub async fn notify_later(listener: Box<dyn Listener>, times: i32) {
+    after(5).await;
+    (0..times).for_each(|index| listener.changed(index));
+}
+
+// @interop
+pub async fn divide_later(a: i32, b: i32) -> Result<i32, MathError> {
+    after(5).await;
+    if b == 0 {
+        return Err(MathError::DivideByZero);
+    }
+    Ok(a / b)
+}
+
+// @interop
+pub async fn checked_points_later(count: i32) -> Result<Vec<Point>, String> {
+    after(5).await;
+    if count < 0 {
+        return Err("negative".to_string());
+    }
+    Ok((0..count).map(|index| Point { x: index as f64, y: 2.0 }).collect())
+}
+
+// @interop
+pub async fn checked_reading_later(value: f64) -> Result<Reading, String> {
+    after(5).await;
+    if value < 0.0 {
+        return Err("negative".to_string());
+    }
+    Ok(Reading { label: format!("r{value}"), value })
+}
+
+// @interop
+pub async fn slow_divide(a: i32, b: i32, milliseconds: i64) -> Result<i32, MathError> {
+    let mut guard = Guard::new();
+    after(milliseconds).await;
+    guard.done = true;
+    if b == 0 {
+        return Err(MathError::DivideByZero);
+    }
+    Ok(a / b)
+}
+
+// @interop
+pub async fn slow_notify(listener: Box<dyn Listener>, milliseconds: i64) -> Result<(), String> {
+    after(milliseconds).await;
+    listener.changed(1);
+    Ok(())
+}
+
+// @interop
+pub async fn slow_points(count: i32, milliseconds: i64) -> Result<Vec<Point>, String> {
+    after(milliseconds).await;
+    Ok((0..count).map(|index| Point { x: index as f64, y: 2.0 }).collect())
+}

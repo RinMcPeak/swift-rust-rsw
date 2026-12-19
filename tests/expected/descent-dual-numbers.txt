@@ -1,0 +1,1 @@
+Lowest point, Swift's dual numbers and Rust's threads: x = -1.3008, height = -3.5139

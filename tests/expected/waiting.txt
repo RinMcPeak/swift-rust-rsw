@@ -1,0 +1,22 @@
+addNow: 5
+addAfterYields: 42
+raced: 42
+greetLater: Hello, world!
+lengthLater: 15.0
+pointsLater: 0.0,1.0 1.0,1.0 2.0,1.0
+middleLater: 2.0 5.0
+readingLater: r2.5 2.5
+notifyLater: the listener heard 10
+Counter.addLater: 13
+divideLater: 3
+divideLater: threw divideByZero
+checkedPointsLater: 2
+checkedPointsLater: threw negative
+checkedReadingLater: r1.5
+checkedReadingLater: threw negative
+slowNotify: ()
+Counter.addSlowly: 4
+slowDivide, cancelled: cancelled
+slowPoints, cancelled: cancelled
+abandoned: 1
+slowDivide, left alone: 3

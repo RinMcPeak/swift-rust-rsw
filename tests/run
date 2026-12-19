@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""
+Runs every check this repository has, and says what it could not run.
+
+    tests/run                   everything that can run on this machine
+    tests/run glue stand-ins    only the stages named
+    tests/run --update          write the glue snapshots again instead of comparing
+    tests/run --plain-only      leave out the --merged builds
+
+The stages, in the order they run:
+
+    scanner     the scanner's own tests (cargo test)
+    server      the language server's own tests (cargo test)
+    grammar     the tree-sitter grammar's corpus     needs the tree-sitter CLI
+    glue        generated glue for the fixtures, compared with tests/glue/
+    rust        the Rust half of every example compiles against its glue
+    stand-ins   C programs play Swift's part against the fixtures' Rust half
+    programs    every fixture and example built, run and compared     needs swiftc
+
+A stage that needs a tool this machine lacks is skipped and listed at the end,
+so a run on Linux says plainly that Swift compiled nothing. See tests/README.md.
+"""
+
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+TESTS = Path(__file__).resolve().parent
+REPOSITORY = TESTS.parent
+BUILD_TOOL = REPOSITORY / "build"
+FIXTURES = sorted(folder for folder in (TESTS / "fixtures").iterdir() if folder.is_dir())
+EXAMPLES = sorted(folder for folder in (REPOSITORY / "examples").iterdir() if folder.is_dir())
+GLUE_FILES = ("glue.h", "glue.rs", "Glue.swift")
+SANITIZERS = ["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]
+
+# A count of milliseconds differs from run to run, and what Apple's language
+# model hears differs between macOS versions; neither is what is being tested.
+MILLISECONDS = re.compile(r"\b\d+ ms\b")
+LINES_LEFT_OUT = re.compile(r"^\s*Swift heard:")
+
+
+class Outcome:
+    def __init__(self):
+        self.passed = []
+        self.failed = []
+        self.skipped = []
+
+    def passes(self, what):
+        self.passed.append(what)
+        say("ok", what)
+
+    def fails(self, what, details=""):
+        self.failed.append(what)
+        say("FAILED", what)
+        if details.strip():
+            print(indented(details.rstrip()), flush=True)
+
+    def skips(self, what, why):
+        self.skipped.append(f"{what}: {why}")
+        say("skipped", f"{what}: {why}")
+
+
+def say(verdict, what):
+    print(f"[{verdict:>7}] {what}", flush=True)
+
+
+def indented(text):
+    return "\n".join(f"          {line}" for line in text.splitlines())
+
+
+def named(project):
+    return str(project.relative_to(REPOSITORY))
+
+
+# ===========================================================================
+# Running other programs
+# ===========================================================================
+
+def output_of(command, folder=REPOSITORY):
+    """Runs a command to its end. Returns whether it succeeded, what it printed, and what it said on the side."""
+    finished = subprocess.run([str(part) for part in command], cwd=folder, capture_output=True, text=True)
+    return finished.returncode == 0, finished.stdout, finished.stderr
+
+
+def last_lines_of(text, count=25):
+    return "\n".join(text.rstrip().splitlines()[-count:])
+
+
+def build_tool(command, project, *switches):
+    return output_of([sys.executable, BUILD_TOOL, command, project, *switches])
+
+
+# ===========================================================================
+# The stages
+# ===========================================================================
+
+def scanner(outcome, options):
+    cargo_tests_of(REPOSITORY / "scanner", "the scanner's tests", outcome)
+
+
+def server(outcome, options):
+    cargo_tests_of(REPOSITORY / "lsp", "the language server's tests", outcome)
+
+
+def cargo_tests_of(crate, what, outcome):
+    succeeded, printed, on_the_side = output_of(["cargo", "test", "--quiet"], folder=crate)
+    counts = [int(count) for count in re.findall(r"(\d+) passed", printed)]
+    if succeeded:
+        outcome.passes(f"{what} ({sum(counts)} of them)")
+    else:
+        outcome.fails(what, last_lines_of(printed + on_the_side, 40))
+
+
+def grammar(outcome, options):
+    tree_sitter = shutil.which("tree-sitter")
+    if not tree_sitter:
+        outcome.skips("the grammar's corpus", "the tree-sitter CLI is not installed (`npm install -g tree-sitter-cli`)")
+        return
+    succeeded, printed, on_the_side = output_of([tree_sitter, "test"], folder=REPOSITORY / "tree-sitter-rsw")
+    if succeeded:
+        outcome.passes("the grammar's corpus")
+    else:
+        outcome.fails("the grammar's corpus", last_lines_of(printed + on_the_side))
+
+
+def glue(outcome, options):
+    """
+    The glue is generated text, so a change to the generator shows up here as
+    a difference in three files that can be read and judged like any other.
+    """
+    for fixture in FIXTURES:
+        if not rust_half_builds(fixture, outcome):
+            continue
+        snapshot = TESTS / "glue" / fixture.name
+        if options.update:
+            snapshot.mkdir(parents=True, exist_ok=True)
+            for file in GLUE_FILES:
+                shutil.copyfile(fixture / "generated" / file, snapshot / file)
+            outcome.passes(f"glue for {named(fixture)} written to {named(snapshot)}")
+            continue
+        differing = [file for file in GLUE_FILES if not same_text(fixture / "generated" / file, snapshot / file)]
+        if differing:
+            outcome.fails(
+                f"glue for {named(fixture)} differs from the snapshot",
+                "\n".join(difference_between(snapshot / file, fixture / "generated" / file) for file in differing)
+                + "\nIf the change is meant, run tests/run glue --update and commit the snapshot.",
+            )
+        else:
+            outcome.passes(f"glue for {named(fixture)} matches the snapshot")
+
+
+def same_text(one, other):
+    return other.is_file() and one.read_text() == other.read_text()
+
+
+def difference_between(expected, found):
+    if not expected.is_file():
+        return f"{named(expected)} does not exist yet."
+    _, printed, _ = output_of(["diff", "-u", expected, found])
+    return last_lines_of(printed, 60)
+
+
+def rust(outcome, options):
+    for example in EXAMPLES + [REPOSITORY / "comparison" / "rsw"]:
+        if rust_half_builds(example, outcome):
+            outcome.passes(f"the Rust half of {named(example)} compiles against its glue")
+
+
+def rust_half_builds(project, outcome):
+    succeeded, printed, on_the_side = build_tool("rust", project)
+    if not succeeded:
+        outcome.fails(f"the Rust half of {named(project)}", last_lines_of(printed + on_the_side, 40))
+    return succeeded
+
+
+def stand_ins(outcome, options):
+    """
+    The Rust half of the glue is the half that manages memory by hand, so it
+    is run under the address and undefined-behaviour sanitizers wherever the C
+    compiler has them.
+    """
+    compiler = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    if not compiler:
+        outcome.skips("the stand-ins", "no C compiler was found")
+        return
+    with tempfile.TemporaryDirectory() as scratch:
+        sanitizers = SANITIZERS if sanitizers_work_with(compiler, Path(scratch)) else []
+        for fixture in FIXTURES:
+            if rust_half_builds(fixture, outcome):
+                run_stand_in(fixture, compiler, sanitizers, Path(scratch), outcome)
+
+
+def sanitizers_work_with(compiler, scratch):
+    source = scratch / "probe.c"
+    source.write_text("int main(void) { return 0; }\n")
+    compiled, _, _ = output_of([compiler, *SANITIZERS, source, "-o", scratch / "probe"])
+    return compiled and output_of([scratch / "probe"])[0]
+
+
+def run_stand_in(fixture, compiler, sanitizers, scratch, outcome):
+    what = f"the stand-in for {named(fixture)}" + (" under the sanitizers" if sanitizers else " (no sanitizers here)")
+    program = scratch / fixture.name
+    library = next((fixture / ".build" / "rust" / "release").glob("lib*.a"))
+    compiled, printed, on_the_side = output_of([
+        compiler, "-std=gnu11", "-Wall", "-Wextra", "-g", *sanitizers,
+        f"-I{fixture / 'generated'}", f"-I{TESTS / 'stand-ins'}",
+        TESTS / "stand-ins" / f"{fixture.name}.c", library, *libraries_rust_needs(),
+        "-o", program,
+    ])
+    if not compiled:
+        outcome.fails(what, last_lines_of(printed + on_the_side, 40))
+        return
+    succeeded, printed, on_the_side = output_of([program])
+    report_program(what, succeeded, printed, on_the_side, expected_output_of(fixture), outcome)
+
+
+def libraries_rust_needs():
+    if sys.platform == "darwin":
+        return ["-framework", "CoreFoundation", "-liconv"]
+    return ["-lpthread", "-ldl", "-lm"]
+
+
+def programs(outcome, options):
+    if not shutil.which("swiftc"):
+        outcome.skips("building and running the fixtures and examples", "`swiftc` was not found, so Swift compiled nothing")
+        return
+    for project in FIXTURES + EXAMPLES:
+        for switches in ([], ["--merged"]):
+            if switches and options.plain_only:
+                continue
+            run_project(project, switches, outcome)
+
+
+def run_project(project, switches, outcome):
+    what = f"{named(project)}{' --merged' if switches else ''} builds, runs and prints what is expected"
+    succeeded, printed, on_the_side = build_tool("run", project, *switches)
+    if not succeeded and "no such module '_Differentiation'" in printed + on_the_side:
+        outcome.skips(what, "this Swift toolchain has no _Differentiation module; one from swift.org does")
+        return
+    if not succeeded:
+        outcome.fails(what, last_lines_of(printed + on_the_side, 40))
+        return
+    report_program(what, True, what_the_program_printed(printed), on_the_side, expected_output_of(project), outcome)
+
+
+def what_the_program_printed(tool_output):
+    """The build tool says `[  run] path` and then hands over to the program."""
+    lines = tool_output.splitlines()
+    starts = [index for index, line in enumerate(lines) if line.startswith("[  run]")]
+    return "\n".join(lines[starts[-1] + 1:]) + "\n" if starts else tool_output
+
+
+def expected_output_of(project):
+    return TESTS / "expected" / f"{project.name}.txt"
+
+
+def report_program(what, succeeded, printed, on_the_side, expected_file, outcome):
+    if not succeeded:
+        outcome.fails(what, last_lines_of(printed + on_the_side, 40))
+        return
+    found, expected = comparable(printed), comparable(expected_file.read_text())
+    if found == expected:
+        outcome.passes(what)
+        return
+    with tempfile.NamedTemporaryFile("w", suffix=".txt") as found_file, tempfile.NamedTemporaryFile("w", suffix=".txt") as wanted_file:
+        found_file.write(found)
+        wanted_file.write(expected)
+        found_file.flush()
+        wanted_file.flush()
+        _, difference, _ = output_of(["diff", "-u", "--label", "expected", "--label", "printed", wanted_file.name, found_file.name])
+    outcome.fails(what, difference)
+
+
+def comparable(text):
+    kept = [line for line in text.splitlines() if not LINES_LEFT_OUT.match(line)]
+    return MILLISECONDS.sub("N ms", "\n".join(kept).strip() + "\n")
+
+
+# ===========================================================================
+# Command line
+# ===========================================================================
+
+STAGES = {
+    "scanner": scanner,
+    "server": server,
+    "grammar": grammar,
+    "glue": glue,
+    "rust": rust,
+    "stand-ins": stand_ins,
+    "programs": programs,
+}
+SWITCHES = ("--update", "--plain-only")
+
+
+class Options:
+    def __init__(self, arguments):
+        self.update = "--update" in arguments
+        self.plain_only = "--plain-only" in arguments
+        self.stages = [argument for argument in arguments if not argument.startswith("--")] or list(STAGES)
+
+
+def main(arguments):
+    unknown = [argument for argument in arguments if argument not in STAGES and argument not in SWITCHES]
+    if unknown:
+        print(f"`{unknown[0]}` is neither a stage nor a switch. Stages: {', '.join(STAGES)}. Switches: {', '.join(SWITCHES)}.")
+        return 2
+
+    options = Options(arguments)
+    outcome = Outcome()
+    for stage in STAGES:
+        if stage in options.stages:
+            STAGES[stage](outcome, options)
+
+    print()
+    print(f"{len(outcome.passed)} passed, {len(outcome.failed)} failed, {len(outcome.skipped)} skipped.")
+    for skipped in outcome.skipped:
+        print(f"  not run: {skipped}")
+    for failed in outcome.failed:
+        print(f"  failed:  {failed}")
+    return 1 if outcome.failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -69,6 +69,7 @@ top-level Swift statements belong in `main.swift` or `main.rsw`.
     comparison/         timing the same calls through this tool, BoltFFI and UniFFI
     tree-sitter-rsw/    a grammar for .rsw files
     editors/zed/        syntax highlighting for the Zed editor
+    tests/              every check there is, run with tests/run
 
 A project keeps what the tool makes for it beside its own sources:
 
@@ -84,6 +85,16 @@ file: the Swift and Rust sections each by their own grammar, and the markers and
 shared sections by the grammar in `tree-sitter-rsw/`. To use it, run
 `zed: install dev extension` in Zed and choose the `editors/zed` folder. The
 Swift sections need Zed's Swift extension installed as well.
+
+## Tests
+
+    tests/run
+
+runs every check the repository has and lists what it could not run on the
+machine it is on. Without Swift it still checks the scanner, the language
+server, the grammar, the generated glue and the Rust half of every crossing;
+with Swift it also builds and runs every example, plain and `--merged`, and
+compares what each prints. `tests/README.md` describes each stage.
 
 ## What crosses, and what it costs
 

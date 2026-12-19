@@ -1,0 +1,3 @@
+Swift asked Rust two slow questions and is free while they run.
+Rust answered [144, 400] after 503 ms, the time of the slower question alone.
+Swift gave up on a five-second question after 104 ms. Questions Rust dropped: 1

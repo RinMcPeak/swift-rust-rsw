@@ -1,0 +1,10 @@
+# A project that exists to be tested: one of every way an async call can go,
+# including being cancelled. See tests/README.md.
+[package]
+name = "waiting-fixture"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+path = "generated/lib.rs"
+crate-type = ["staticlib"]

@@ -1,0 +1,10 @@
+Q: What broke after the login changed?
+   Rust answers: a change to login reaches cart, checkout, payment, receipt, profile, menu
+Q: Which nodes come before payments?
+   Rust answers: payment depends on catalog, login, cart, checkout
+Q: Where does the cart live?
+   Rust answers: App > Store > Purchase > cart
+Q: How do I get from the catalog to receipts?
+   Rust answers: catalog -> cart -> checkout -> payment -> receipt
+Q: In what order should everything be built?
+   Rust answers: catalog, login, cart, checkout, payment, receipt, profile, menu

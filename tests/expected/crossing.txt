@@ -1,0 +1,31 @@
+add: 5
+scaled: -25
+isEven: true false
+opposite: south west north east
+distance: 5.0
+midpoint: 1.5 2.0
+textLength: 5
+greet: Hello, world! Hello, world!
+sumOf: 5.0
+walk: compass to 1.0,1.0 going north, 4 steps, arrived true
+totalLength: 15.0
+largest: 9.25
+makePoints: 0.0,1.0 1.0,1.0 2.0,1.0
+squares: [0, 1, 4, 9, 16]
+checkedDivide: 3
+checkedDivide: threw divideByZero
+checkedDivide: threw tooLarge
+parsed: 42
+parsed: threw `forty` is not a whole number
+requirePositive: ()
+requirePositive: threw 0 is not positive
+pointsUpTo: 2
+pointsUpTo: threw tooLarge
+journeyOrReason: 1
+journeyOrReason: threw a journey cannot have fewer than no steps
+Counter.add: 5 7
+Counter.notify: the listener heard 6
+Counter.label: count 7
+Counter.addBelow: 8
+Counter.addBelow: threw 13 is not below 10
+Counter.startingAt: 101

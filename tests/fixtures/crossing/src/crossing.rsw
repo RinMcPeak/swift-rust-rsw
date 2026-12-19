@@ -1,0 +1,255 @@
+// One of every way something can cross the boundary in an ordinary call.
+// Nothing here is meant as an example to learn from; each declaration is
+// present because the glue treats its kind differently from the others.
+
+--- shared
+
+struct Point {
+    x: f64
+    y: f64
+}
+
+--- swift
+
+// @interop
+enum Direction: CaseIterable {
+    case north
+    case east
+    case south
+    case west
+}
+
+// @interop
+enum MathError: Error {
+    case divideByZero
+    case tooLarge
+}
+
+// @interop
+protocol Sampler {
+    func sample(at index: Int32) -> Double
+}
+
+// @interop
+protocol Guide {
+    func name() -> String
+    func isOpen(_ direction: Direction) -> Bool
+    func step(from point: Point, toward direction: Direction) -> Point
+}
+
+// @interop
+protocol Listener {
+    func changed(_ value: Int32)
+}
+
+struct Ramp: Sampler {
+    func sample(at index: Int32) -> Double {
+        return Double(index) * 0.5
+    }
+}
+
+struct Compass: Guide {
+    func name() -> String {
+        return "compass"
+    }
+
+    func isOpen(_ direction: Direction) -> Bool {
+        return direction != .west
+    }
+
+    func step(from point: Point, toward direction: Direction) -> Point {
+        switch direction {
+        case .north: return Point(x: point.x, y: point.y + 1)
+        case .east: return Point(x: point.x + 1, y: point.y)
+        case .south: return Point(x: point.x, y: point.y - 1)
+        case .west: return Point(x: point.x - 1, y: point.y)
+        }
+    }
+}
+
+final class Tally: Listener {
+    var total = 0
+
+    func changed(_ value: Int32) {
+        total &+= Int(value)
+    }
+}
+
+--- rust
+
+use crate::{Direction, Guide, Listener, MathError, Point, Sampler};
+use std::sync::atomic::{AtomicI64, Ordering};
+
+const DIRECTIONS: [Direction; 4] = [Direction::North, Direction::East, Direction::South, Direction::West];
+
+// @interop
+pub struct Journey {
+    pub guide: String,
+    pub end: Point,
+    pub last: Direction,
+    pub steps: i32,
+    pub arrived: bool,
+}
+
+// @interop object
+pub struct Counter {
+    value: AtomicI64,
+    listener: Box<dyn Listener>,
+}
+
+impl Counter {
+    // @interop
+    pub fn new(listener: Box<dyn Listener>) -> Self {
+        Counter { value: AtomicI64::new(0), listener }
+    }
+
+    // @interop
+    pub fn starting_at(start: i64, listener: Box<dyn Listener>) -> Self {
+        Counter { value: AtomicI64::new(start), listener }
+    }
+
+    // @interop
+    pub fn add(&self, amount: i64) -> i64 {
+        self.value.fetch_add(amount, Ordering::SeqCst) + amount
+    }
+
+    // @interop
+    pub fn notify(&self, times: i32) {
+        (0..times).for_each(|index| self.listener.changed(index));
+    }
+
+    // @interop
+    pub fn label(&self, prefix: &str) -> String {
+        format!("{prefix}{}", self.value.load(Ordering::SeqCst))
+    }
+
+    // @interop
+    pub fn add_below(&self, amount: i64, limit: i64) -> Result<i64, String> {
+        let sum = self.value.load(Ordering::SeqCst) + amount;
+        if sum >= limit {
+            return Err(format!("{sum} is not below {limit}"));
+        }
+        Ok(self.add(amount))
+    }
+}
+
+// @interop
+pub fn nothing() {}
+
+// @interop
+pub fn add(a: i32, b: i32) -> i32 {
+    a.wrapping_add(b)
+}
+
+// @interop
+pub fn scaled(value: i64, by: f64, negated: bool) -> i64 {
+    let scaled = (value as f64 * by) as i64;
+    if negated { -scaled } else { scaled }
+}
+
+// @interop
+pub fn is_even(value: i32) -> bool {
+    value % 2 == 0
+}
+
+// @interop
+pub fn opposite(direction: Direction) -> Direction {
+    match direction {
+        Direction::North => Direction::South,
+        Direction::East => Direction::West,
+        Direction::South => Direction::North,
+        Direction::West => Direction::East,
+    }
+}
+
+// @interop
+pub fn distance(a: Point, b: Point) -> f64 {
+    ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt()
+}
+
+// @interop
+pub fn midpoint(a: Point, b: Point) -> Point {
+    Point { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0 }
+}
+
+// @interop
+pub fn text_length(text: &str) -> i32 {
+    text.chars().count() as i32
+}
+
+// @interop
+pub fn greet(name: &str, times: i32) -> String {
+    vec![format!("Hello, {name}!"); times as usize].join(" ")
+}
+
+// @interop
+pub fn sum_of(source: &dyn Sampler, count: i32) -> f64 {
+    (0..count).map(|index| source.sample(index)).sum()
+}
+
+/* Walks in each open direction in turn, which calls every method the guide has. */
+// @interop
+pub fn walk(guide: &dyn Guide, from: Point, steps: i32) -> Journey {
+    let open: Vec<Direction> = DIRECTIONS.into_iter().filter(|direction| guide.is_open(*direction)).collect();
+    let mut end = from;
+    let mut last = Direction::North;
+    for step in 0..steps.max(0) as usize {
+        last = open[step % open.len()];
+        end = guide.step(end, last);
+    }
+    Journey { guide: guide.name(), end, last, steps, arrived: steps > 0 }
+}
+
+// @interop
+pub fn total_length(points: &[Point]) -> f64 {
+    points.iter().map(|point| (point.x * point.x + point.y * point.y).sqrt()).sum()
+}
+
+// @interop
+pub fn largest(values: &[f64]) -> f64 {
+    values.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+}
+
+// @interop
+pub fn make_points(count: i32) -> Vec<Point> {
+    (0..count).map(|index| Point { x: index as f64, y: 1.0 }).collect()
+}
+
+// @interop
+pub fn squares(count: i32) -> Vec<i64> {
+    (0..count as i64).map(|value| value * value).collect()
+}
+
+// @interop
+pub fn checked_divide(a: i32, b: i32) -> Result<i32, MathError> {
+    if b == 0 {
+        return Err(MathError::DivideByZero);
+    }
+    a.checked_div(b).ok_or(MathError::TooLarge)
+}
+
+// @interop
+pub fn parsed(text: &str) -> Result<i32, String> {
+    text.trim().parse().map_err(|_| format!("`{text}` is not a whole number"))
+}
+
+// @interop
+pub fn require_positive(value: i32) -> Result<(), String> {
+    if value > 0 { Ok(()) } else { Err(format!("{value} is not positive")) }
+}
+
+// @interop
+pub fn points_up_to(count: i32) -> Result<Vec<Point>, MathError> {
+    if count > 1000 {
+        return Err(MathError::TooLarge);
+    }
+    Ok(make_points(count))
+}
+
+// @interop
+pub fn journey_or_reason(guide: &dyn Guide, steps: i32) -> Result<Journey, String> {
+    if steps < 0 {
+        return Err("a journey cannot have fewer than no steps".to_string());
+    }
+    Ok(walk(guide, Point { x: 0.0, y: 0.0 }, steps))
+}

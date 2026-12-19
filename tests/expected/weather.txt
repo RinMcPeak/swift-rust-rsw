@@ -1,0 +1,3 @@
+sunny: 24°C. Rust says: wear sunglasses (Sunny received from Swift)
+rainy: 12°C. Rust says: bring an umbrella (Rainy received from Swift)
+snowy: -6°C. Rust says: find your warmest boots (Snowy received from Swift)

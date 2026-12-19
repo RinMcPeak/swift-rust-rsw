@@ -1,0 +1,5 @@
+sunny: 24°C. Rust says: wear sunglasses (Sunny received from Swift)
+rainy: 12°C. Rust says: bring an umbrella (Rainy received from Swift)
+snowy: -6°C. Rust says: find your warmest boots (Snowy received from Swift)
+Rust measured a circle covering 3.14 square units. Large: false
+Rust measured a rectangle covering 12.00 square units. Large: true

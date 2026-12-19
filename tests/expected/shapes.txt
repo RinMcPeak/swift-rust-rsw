@@ -1,0 +1,3 @@
+Rust measured a circle covering 3.14 square metres. Large: false
+Rust measured a rectangle covering 12.00 square metres. Large: true
+Shared Size from Rust: 4.0 x 4.0, doubled: 8.0 x 8.0
