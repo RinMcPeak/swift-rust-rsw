@@ -1,0 +1,5 @@
+2: code before the first section marker. Start a section with a line that says `--- swift`, `--- rust` or `--- shared`.
+8: shared struct Point declares `x` twice
+14: enum Kind is generic; an enum that crosses needs concrete types
+20: `private` has to be `pub` for the generated glue to call it
+25: `// @interop` has to be on a line of its own, above what it marks

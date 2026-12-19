@@ -1,0 +1,3 @@
+1: `private` has to be `pub` for the generated glue to call it
+4: `generic` is generic; a function that crosses needs concrete types
+7: `pattern` has a parameter written as a pattern; give it a plain name

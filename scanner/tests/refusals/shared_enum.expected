@@ -1,0 +1,1 @@
+1: a shared section holds only structs, not `enum`

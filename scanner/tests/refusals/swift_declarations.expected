@@ -1,0 +1,4 @@
+3: Factory.make is static; Rust can only call methods on a value
+6: `// @interop` has to be on a line of its own, above what it marks
+9: enum Tree is generic; an enum that crosses needs concrete types
+14: only declarations at the top level of a file can cross, not ones nested in another type

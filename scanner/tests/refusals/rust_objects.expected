@@ -1,0 +1,6 @@
+4: `Plain` is not marked `// @interop object`, so its functions cannot cross
+12: `change` takes `&mut self`. Swift may call an object from any thread, so its methods take `&self`; keep changing state behind a Mutex or an atomic
+15: `neither` is neither a method taking `&self` nor a constructor returning `Self`
+18: `try_new` is a constructor that can fail; those cannot cross yet
+21: `make` is an async constructor; those cannot cross yet
+26: functions cross from a type's own `impl Thing` block, not from a trait implementation

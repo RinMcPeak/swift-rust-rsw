@@ -1,0 +1,25 @@
+// A comment before the first marker is fine.
+let stray = 1
+
+--- shared
+
+struct Point {
+    x: f64
+    x: f64
+}
+
+--- swift
+
+// @interop
+enum Kind<T> {
+    case one
+}
+
+--- rust
+
+// @interop
+fn private() {}
+
+--- swift
+
+let late = 1 // @interop

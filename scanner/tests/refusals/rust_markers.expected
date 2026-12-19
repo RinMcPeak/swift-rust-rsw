@@ -1,0 +1,5 @@
+1: `// @interop` marks a `pub fn`, a `pub struct`, or a function inside an `impl` block, written directly in the file; nothing like that follows this one
+4: `// @interop` marks a `pub fn`, a `pub struct`, or a function inside an `impl` block, written directly in the file; nothing like that follows this one
+7: `// @interop objekt` is not a marker this tool knows
+11: `// @interop` marks a `pub fn`, a `pub struct`, or a function inside an `impl` block, written directly in the file; nothing like that follows this one
+16: `// @interop` marks a `pub fn`, a `pub struct`, or a function inside an `impl` block, written directly in the file; nothing like that follows this one
