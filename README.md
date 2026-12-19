@@ -63,6 +63,7 @@ top-level Swift statements belong in `main.swift` or `main.rsw`.
 
     build               the build tool
     scanner/            the part of the tool that reads your sources, in Rust
+    lsp/                a language server: squiggles and completions for editors
     examples/           one small project per idea; see examples/README.md
     comparison/         timing the same calls through this tool, BoltFFI and UniFFI
     tree-sitter-rsw/    a grammar for .rsw files

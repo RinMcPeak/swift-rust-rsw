@@ -1,0 +1,12 @@
+# The language server for .rsw files: what an editor asks for squiggles and
+# completions. It reads sources with the scanner the build tool uses, and gets
+# compiler errors by running the build tool itself.
+[package]
+name = "rsw-lsp"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+interop-scan = { path = "../scanner" }
+regex = "1"
+serde_json = "1"
