@@ -2,6 +2,7 @@
 // rsw and boltffi folders. UniFFI has no closure parameters, so the callback is
 // a trait that Swift implements.
 
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
 uniffi::setup_scaffolding!();
@@ -50,4 +51,31 @@ pub fn total_length(points: Vec<Point>) -> f64 {
 #[uniffi::export]
 pub fn make_points(count: i32) -> Vec<Point> {
     (0..count).map(|index| Point { x: index as f64, y: 1.0 }).collect()
+}
+
+#[uniffi::export(with_foreign)]
+pub trait Listener: Send + Sync {
+    fn changed(&self, value: i32);
+}
+
+#[derive(uniffi::Object)]
+pub struct Counter {
+    value: AtomicI64,
+    listener: Arc<dyn Listener>,
+}
+
+#[uniffi::export]
+impl Counter {
+    #[uniffi::constructor]
+    pub fn new(listener: Arc<dyn Listener>) -> Arc<Self> {
+        Arc::new(Counter { value: AtomicI64::new(0), listener })
+    }
+
+    pub fn add(&self, amount: i64) -> i64 {
+        self.value.fetch_add(amount, Ordering::Relaxed) + amount
+    }
+
+    pub fn notify(&self, times: i32) {
+        (0..times).for_each(|index| self.listener.changed(index));
+    }
 }

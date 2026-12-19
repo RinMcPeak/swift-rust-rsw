@@ -15,6 +15,19 @@ protocol Sampler {
     func sample(at index: Int32) -> Double
 }
 
+// @interop
+protocol Listener {
+    func changed(_ value: Int32)
+}
+
+final class Tally: Listener {
+    var total = 0
+
+    func changed(_ value: Int32) {
+        total &+= Int(value)
+    }
+}
+
 struct Ramp: Sampler {
     func sample(at index: Int32) -> Double {
         return Double(index) * 0.5
@@ -23,7 +36,31 @@ struct Ramp: Sampler {
 
 --- rust
 
-use crate::{Point, Sampler};
+use crate::{Listener, Point, Sampler};
+use std::sync::atomic::{AtomicI64, Ordering};
+
+// @interop object
+pub struct Counter {
+    value: AtomicI64,
+    listener: Box<dyn Listener>,
+}
+
+impl Counter {
+    // @interop
+    pub fn new(listener: Box<dyn Listener>) -> Self {
+        Counter { value: AtomicI64::new(0), listener }
+    }
+
+    // @interop
+    pub fn add(&self, amount: i64) -> i64 {
+        self.value.fetch_add(amount, Ordering::Relaxed) + amount
+    }
+
+    // @interop
+    pub fn notify(&self, times: i32) {
+        (0..times).for_each(|index| self.listener.changed(index));
+    }
+}
 
 // @interop
 pub fn add(a: i32, b: i32) -> i32 {

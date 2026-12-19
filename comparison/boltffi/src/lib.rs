@@ -2,6 +2,7 @@
 // rsw and uniffi folders.
 
 use boltffi::{data, export};
+use std::sync::atomic::{AtomicI64, Ordering};
 
 boltffi::scaffolding!();
 
@@ -45,4 +46,30 @@ pub fn total_length(points: &[Point]) -> f64 {
 #[export]
 pub fn make_points(count: i32) -> Vec<Point> {
     (0..count).map(|index| Point { x: index as f64, y: 1.0 }).collect()
+}
+
+#[export]
+pub trait Listener: Send + Sync {
+    fn changed(&self, value: i32);
+}
+
+#[export]
+pub struct Counter {
+    value: AtomicI64,
+    listener: Box<dyn Listener>,
+}
+
+#[export]
+impl Counter {
+    pub fn new(listener: Box<dyn Listener>) -> Self {
+        Counter { value: AtomicI64::new(0), listener }
+    }
+
+    pub fn add(&self, amount: i64) -> i64 {
+        self.value.fetch_add(amount, Ordering::Relaxed) + amount
+    }
+
+    pub fn notify(&self, times: i32) {
+        (0..times).for_each(|index| self.listener.changed(index));
+    }
 }

@@ -84,6 +84,10 @@ parser. What can cross:
                  the value is lent, not boxed, and Rust may call its methods
                  from several threads
     structs      declared in Rust with pub fields, returned to Swift
+    objects      a Rust struct marked `// @interop object`; Swift holds it as a
+                 class for as long as it likes and calls its marked methods
+    Box<dyn P>   as a Rust parameter: a Swift value behind protocol P that Rust
+                 keeps and may call at any later time
 """
 
 import ctypes
@@ -115,6 +119,8 @@ SIGNATURE_FILE = GENERATED / ".signature"
 MARKER = r"//[ \t]*@interop[ \t]*\n\s*"
 
 MARKED = MARKER + r"(?:#\[[^\]]*\]\s*)*"
+OBJECT_MARKED = r"//[ \t]*@interop[ \t]+object[ \t]*\n\s*" + r"(?:#\[[^\]]*\]\s*)*"
+RECEIVERS = ("&self", "&mut self", "self", "mut self")
 
 Enum = namedtuple("Enum", "name cases")
 Method = namedtuple("Method", "name parameters returns")
@@ -124,7 +130,8 @@ Parameter = namedtuple("Parameter", "name type")
 Struct = namedtuple("Struct", "module name fields")
 SharedStruct = namedtuple("SharedStruct", "name fields")
 Function = namedtuple("Function", "module name parameters returns")
-Boundary = namedtuple("Boundary", "shared enums protocols structs functions rust_modules")
+Object = namedtuple("Object", "module name constructors methods")
+Boundary = namedtuple("Boundary", "shared enums protocols structs objects functions rust_modules")
 
 
 # ---------------------------------------------------------------------------
@@ -271,6 +278,7 @@ def read_boundary():
         enums=[enum for file in swift_files() for enum in enums_marked_in(file)],
         protocols=[protocol for file in swift_files() for protocol in protocols_marked_in(file)],
         structs=[struct for file in rust_files() for struct in structs_marked_in(file)],
+        objects=[an_object for file in rust_files() for an_object in objects_marked_in(file)],
         functions=[function for file in rust_files() for function in functions_marked_in(file)],
         rust_modules=rust_modules(),
     )
@@ -390,12 +398,56 @@ def fields_declared_in(struct_body, struct_name, rust_file):
 
 
 def functions_marked_in(rust_file):
-    pattern = MARKED + r"pub\s+fn\s+(\w+)\s*\(([^)]*)\)\s*(?:->\s*([^{]+?))?\s*\{"
+    return [function for owner, function in callables_marked_in(rust_file) if owner is None]
+
+
+def objects_marked_in(rust_file):
+    """
+    An object is a struct marked `// @interop object`. Its marked functions are
+    found in its `impl` block: one that takes `&self` is a method, one that
+    returns `Self` is a constructor.
+    """
     text = rust_file.read_text()
+    names = re.findall(OBJECT_MARKED + r"pub\s+struct\s+(\w+)", text)
+    owned = callables_marked_in(rust_file)
     return [
-        Function(rust_file.stem, name, parameters_in(parameter_list), returns or "()")
-        for name, parameter_list, returns in re.findall(pattern, text)
+        Object(
+            rust_file.stem,
+            name,
+            constructors=[f for owner, f in owned if owner == name and f.returns in ("Self", name)],
+            methods=[f for owner, f in owned if owner == name and f.returns not in ("Self", name)],
+        )
+        for name in names
     ]
+
+
+def callables_marked_in(rust_file):
+    """Every marked function as (owning object or None, Function)."""
+    text = rust_file.read_text()
+    object_names = set(re.findall(OBJECT_MARKED + r"pub\s+struct\s+(\w+)", text))
+    impl_blocks = [(found.start(), found.group(1)) for found in re.finditer(r"^impl\s+(\w+)\s*\{", text, re.MULTILINE)]
+    pattern = MARKED + r"pub\s+fn\s+(\w+)\s*\(([^)]*)\)\s*(?:->\s*([^{]+?))?\s*\{"
+
+    callables = []
+    for found in re.finditer(pattern, text):
+        name, parameter_list, returns = found.group(1), found.group(2), found.group(3) or "()"
+        receiver, parameters = receiver_and_parameters_in(parameter_list)
+        enclosing = [impl_name for start, impl_name in impl_blocks if start < found.start()]
+        owner = enclosing[-1] if enclosing and enclosing[-1] in object_names else None
+        belongs_to_object = owner and (receiver or returns in ("Self", owner))
+        if receiver and receiver != "&self":
+            raise BuildError(
+                f"{relative(rust_file)}: {name} takes `{receiver}`. Swift may call an object from any "
+                "thread, so its methods take `&self`; keep changing state behind a Mutex or an atomic."
+            )
+        callables.append((owner if belongs_to_object else None, Function(rust_file.stem, name, parameters, returns)))
+    return callables
+
+
+def receiver_and_parameters_in(parameter_list):
+    items = [" ".join(item.split()) for item in parameter_list.split(",") if item.strip()]
+    receiver = items[0] if items and items[0] in RECEIVERS else None
+    return receiver, parameters_in(",".join(items[1:] if receiver else items))
 
 
 def parameters_in(parameter_list):
@@ -438,13 +490,19 @@ def check_types_are_supported(boundary):
     for struct in boundary.structs:
         for field in struct.fields:
             require(field.type, values | {"String"}, f"{struct.module}.rs, struct {struct.name}")
-    for function in boundary.functions:
-        place = f"{function.module}.rs, fn {function.name}"
+    methods = [(o, f) for o in boundary.objects for f in o.constructors + o.methods]
+    callables = [(None, f) for f in boundary.functions] + methods
+    boxed_protocols = {f"Box<dyn {protocol.name}>" for protocol in boundary.protocols}
+    for owner, function in callables:
+        of_object = f"{owner.name}::" if owner else ""
+        place = f"{function.module}.rs, fn {of_object}{function.name}"
         elements = set(SCALARS) | shared_names
         slices = {f"&[{element}]" for element in elements}
         lists = {f"Vec<{element}>" for element in elements}
         for parameter in function.parameters:
-            require(parameter.type, values | protocol_references | slices | {"&str"}, place)
+            require(parameter.type, values | protocol_references | boxed_protocols | slices | {"&str"}, place)
+        if owner and function in owner.constructors:
+            continue
         require(function.returns, values | struct_names | lists | {"String", "()"}, place)
 
 
@@ -528,6 +586,19 @@ def is_protocol_reference(type_name):
     return type_name.startswith("&dyn ")
 
 
+def is_boxed_protocol(type_name):
+    """A Swift value Rust keeps, written `Box<dyn Name>` in Rust."""
+    return type_name.startswith("Box<dyn ") and type_name.endswith(">")
+
+
+def boxed_protocol_named_in(type_name):
+    return type_name[len("Box<dyn "):-1].strip()
+
+
+def object_symbol(an_object, function_name):
+    return f"interop_{an_object.name}_{function_name}"
+
+
 def is_slice(type_name):
     """A borrowed run of values, written `&[T]` in Rust."""
     return type_name.startswith("&[") and type_name.endswith("]")
@@ -575,12 +646,16 @@ def c_type(type_name, boundary):
         return f"Interop{type_name}"
     if is_protocol_reference(type_name):
         return f"Interop{protocol_named_in(type_name)}"
+    if is_boxed_protocol(type_name):
+        return f"InteropBoxed{boxed_protocol_named_in(type_name)}"
     return SCALARS[type_name][0]
 
 
 def swift_type(type_name, boundary):
     if is_protocol_reference(type_name):
         return f"any {protocol_named_in(type_name)}"
+    if is_boxed_protocol(type_name):
+        return f"any {boxed_protocol_named_in(type_name)}"
     if type_name == "&str":
         return "String"
     if is_slice(type_name) or is_list(type_name):
@@ -600,6 +675,7 @@ def rust_type_at_boundary(type_name, boundary):
         or is_list(type_name)
         or is_struct(type_name, boundary)
         or is_protocol_reference(type_name)
+        or is_boxed_protocol(type_name)
     )
     if crosses_as_a_carrier:
         return c_type(type_name, boundary)
@@ -613,8 +689,10 @@ def rust_type_at_boundary(type_name, boundary):
 def c_header_for(boundary):
     sections = [f"/* {BANNER} */\n#include <stdbool.h>\n#include <stdint.h>", C_STRING_TYPES, C_LIST_TYPES]
     sections += [c_struct_named(struct.name, struct.fields, boundary) for struct in boundary.shared]
-    sections += [c_method_table_for(protocol, boundary) for protocol in boundary.protocols]
+    sections += [c_method_table_for(protocol, boundary, kept=False) for protocol in boundary.protocols]
+    sections += [c_method_table_for(protocol, boundary, kept=True) for protocol in boundary.protocols]
     sections += [c_struct_named(f"Interop{struct.name}", struct.fields, boundary) for struct in boundary.structs]
+    sections += [c_declarations_of_object(an_object, boundary) for an_object in boundary.objects]
     sections.append("\n".join(
         [c_declaration_of(function, boundary) for function in boundary.functions]
         + C_STRING_FUNCTIONS
@@ -658,19 +736,40 @@ C_STRING_FUNCTIONS = [
 ]
 
 
-def c_method_table_for(protocol, boundary):
-    """A borrowed Swift value behind a protocol: where it is, plus one C function per method."""
+def c_method_table_for(protocol, boundary, kept):
+    """
+    A Swift value behind a protocol: where it is, plus one C function per
+    method. A lent value is only good for one call. A kept one also carries the
+    function that lets go of it, for Rust to call when it is finished.
+    """
     methods = "".join(
         f"    {c_return_of(method.returns, boundary)} (*{snake_case(method.name)})"
         f"({c_parameters_of(method, boundary, leading=['const void *instance'])});\n"
         for method in protocol.methods
     )
+    release = "    void (*interop_release)(const void *instance);\n" if kept else ""
+    name = f"InteropBoxed{protocol.name}" if kept else f"Interop{protocol.name}"
     return (
         "typedef struct {\n"
         "    const void *interop_instance;\n"
         f"{methods}"
-        f"}} Interop{protocol.name};"
+        f"{release}"
+        f"}} {name};"
     )
+
+
+def c_declarations_of_object(an_object, boundary):
+    lines = [
+        f"void *{object_symbol(an_object, constructor.name)}({c_parameters_of(constructor, boundary) or 'void'});"
+        for constructor in an_object.constructors
+    ]
+    lines += [
+        f"{c_return_of(method.returns, boundary)} {object_symbol(an_object, method.name)}"
+        f"({c_parameters_of(method, boundary, leading=['void *object'])});"
+        for method in an_object.methods
+    ]
+    lines.append(f"void {object_symbol(an_object, 'release')}(void *object);")
+    return "\n".join(lines)
 
 
 def c_struct_named(name, fields, boundary):
@@ -745,13 +844,14 @@ def rust_crate_root_for(boundary):
 def rust_glue_for(boundary):
     sections = [
         f"// {BANNER}",
-        "#![allow(dead_code, unused_imports)]",
+        "#![allow(dead_code, unused_imports, non_snake_case)]",
         "use std::ffi::c_void;\nuse std::mem::{ManuallyDrop, MaybeUninit};",
     ]
     sections += [rust_shared_struct_for(struct) for struct in boundary.shared]
     sections += [rust_mirror_of(enum) for enum in boundary.enums]
     sections += [rust_trait_for(protocol, boundary) for protocol in boundary.protocols]
     sections += [rust_struct_carrier_for(struct, boundary) for struct in boundary.structs]
+    sections += [rust_object_glue_for(an_object, boundary) for an_object in boundary.objects]
     sections += [rust_shim_for(function, boundary) for function in boundary.functions]
     sections.append(RUST_STRING_SUPPORT)
     sections.append(RUST_LIST_SUPPORT)
@@ -792,36 +892,59 @@ def rust_mirror_of(enum):
 
 def rust_trait_for(protocol, boundary):
     """
-    The Swift protocol becomes a Rust trait. Interop<Name> is a Swift value on
-    loan for the length of one call: it implements the trait by calling back
-    into Swift, and owns nothing.
+    The Swift protocol becomes a Rust trait, with two ways of holding a Swift
+    value that conforms to it. Both implement the trait by calling back into
+    Swift.
 
-    The trait is Sync so Rust may call the value from several threads during
-    that call. Nothing checks this on the Swift side: a conforming type has to
-    tolerate concurrent calls, which any type without mutable state does.
+    Interop<Name> is a value on loan for the length of one call; it owns
+    nothing. InteropBoxed<Name> is a value Rust keeps, as `Box<dyn Name>`, and
+    lets go of when the box is dropped.
+
+    The trait is Send and Sync so Rust may keep a value, move it between
+    threads and call it from several at once. Nothing checks this on the Swift
+    side: a conforming type has to tolerate concurrent calls.
     """
-    carrier = f"Interop{protocol.name}"
     requirements = "".join(
         f"    fn {snake_case(m.name)}({rust_method_parameters(m)}){rust_arrow(m.returns)};\n"
         for m in protocol.methods
     )
+    return (
+        f"/// Mirror of the Swift protocol `{protocol.name}`.\n"
+        f"pub trait {protocol.name}: Send + Sync {{\n{requirements}}}\n\n"
+        + rust_carrier_for(protocol, boundary, kept=False)
+        + "\n\n"
+        + rust_carrier_for(protocol, boundary, kept=True)
+    )
+
+
+def rust_carrier_for(protocol, boundary, kept):
+    carrier = f"InteropBoxed{protocol.name}" if kept else f"Interop{protocol.name}"
     table = "".join(
         f'    {snake_case(m.name)}: extern "C" fn('
         f"{rust_parameters_of(m, boundary, leading=['instance: *const c_void'])})"
         f"{rust_return_of(m.returns, boundary)},\n"
         for m in protocol.methods
     )
+    release_field = '    interop_release: extern "C" fn(*const c_void),\n' if kept else ""
     calls = "".join(rust_call_into_swift(m, boundary) for m in protocol.methods)
+    letting_go = (
+        f"\n\nimpl Drop for {carrier} {{\n"
+        "    fn drop(&mut self) {\n"
+        "        (self.interop_release)(self.interop_instance)\n"
+        "    }\n"
+        "}"
+    ) if kept else ""
     return (
-        f"/// Mirror of the Swift protocol `{protocol.name}`.\n"
-        f"pub trait {protocol.name}: Sync {{\n{requirements}}}\n\n"
         "#[repr(C)]\n"
         f"pub struct {carrier} {{\n"
         "    interop_instance: *const c_void,\n"
         f"{table}"
+        f"{release_field}"
         "}\n\n"
+        f"unsafe impl Send for {carrier} {{}}\n"
         f"unsafe impl Sync for {carrier} {{}}\n\n"
         f"impl {protocol.name} for {carrier} {{\n{calls}}}"
+        f"{letting_go}"
     )
 
 
@@ -910,25 +1033,72 @@ def rust_value_arriving(parameter, boundary):
         return f"unsafe {{ *{parameter.name} }}"
     if is_slice(parameter.type):
         return f"unsafe {{ {parameter.name}.as_slice::<{element_of(parameter.type)}>() }}"
+    if is_boxed_protocol(parameter.type):
+        return f"Box::new({parameter.name})"
     return parameter.name
 
 
 def rust_shim_for(function, boundary):
-    arguments = ", ".join(rust_value_arriving(p, boundary) for p in function.parameters)
-    call = f"crate::{function.module}::{function.name}({arguments})"
-    if function.returns == "()":
-        body = f"{call};"
-    elif is_shared(function.returns, boundary):
-        body = f"let result = {call};\n    unsafe {{ interop_result.write(result) }}"
-    else:
-        body = rust_value_leaving(call, function.returns, boundary)
-    return (
-        "#[no_mangle]\n"
-        f'pub extern "C" fn {symbol_for(function)}({rust_parameters_of(function, boundary)})'
-        f"{rust_return_of(function.returns, boundary)} {{\n"
-        f"    {body}\n"
-        "}"
+    call = f"crate::{function.module}::{function.name}({rust_arguments_for(function, boundary)})"
+    return rust_exported_function(
+        symbol_for(function), rust_parameters_of(function, boundary),
+        rust_return_of(function.returns, boundary), rust_statements_returning(call, function.returns, boundary),
     )
+
+
+def rust_arguments_for(function, boundary):
+    return ", ".join(rust_value_arriving(p, boundary) for p in function.parameters)
+
+
+def rust_statements_returning(call, returns, boundary):
+    if returns == "()":
+        return [f"{call};"]
+    if is_shared(returns, boundary):
+        return [f"let result = {call};", "unsafe { interop_result.write(result) }"]
+    return [rust_value_leaving(call, returns, boundary)]
+
+
+def rust_exported_function(symbol, parameters, returns, statements):
+    body = "".join(f"    {statement}\n" for statement in statements)
+    return f'#[no_mangle]\npub extern "C" fn {symbol}({parameters}){returns} {{\n{body}}}'
+
+
+def rust_object_glue_for(an_object, boundary):
+    """
+    A Rust object lives in a Box that Swift holds by address. A constructor
+    hands the address out, each method borrows the object through it, and the
+    release function, called when the Swift class is deallocated, frees it.
+
+    Swift may use the object from any thread, so the first item refuses to
+    compile unless the type is safe for that.
+    """
+    path = f"crate::{an_object.module}::{an_object.name}"
+    borrow = f"let object = unsafe {{ &*object.cast::<{path}>() }};"
+    items = [
+        f"const _: fn() = || {{\n"
+        f"    fn usable_from_any_thread<Object: Send + Sync>() {{}}\n"
+        f"    usable_from_any_thread::<{path}>();\n"
+        "};"
+    ]
+    for constructor in an_object.constructors:
+        made = f"{path}::{constructor.name}({rust_arguments_for(constructor, boundary)})"
+        items.append(rust_exported_function(
+            object_symbol(an_object, constructor.name), rust_parameters_of(constructor, boundary),
+            " -> *mut c_void", [f"Box::into_raw(Box::new({made})).cast()"],
+        ))
+    for method in an_object.methods:
+        call = f"object.{method.name}({rust_arguments_for(method, boundary)})"
+        items.append(rust_exported_function(
+            object_symbol(an_object, method.name),
+            rust_parameters_of(method, boundary, leading=["object: *mut c_void"]),
+            rust_return_of(method.returns, boundary),
+            [borrow] + rust_statements_returning(call, method.returns, boundary),
+        ))
+    items.append(rust_exported_function(
+        object_symbol(an_object, "release"), "object: *mut c_void", "",
+        [f"drop(unsafe {{ Box::from_raw(object.cast::<{path}>()) }});"],
+    ))
+    return "\n\n".join(items)
 
 
 def rust_list_release_for(element_type):
@@ -1044,6 +1214,7 @@ def swift_glue_for(boundary):
     sections += [swift_conversions_for(enum) for enum in boundary.enums]
     sections += [swift_handle_for(protocol, boundary) for protocol in boundary.protocols]
     sections += [swift_mirror_of(struct, boundary) for struct in boundary.structs]
+    sections += [swift_class_for(an_object, boundary) for an_object in boundary.objects]
     sections += [swift_wrapper_for(function, boundary) for function in boundary.functions]
     return "\n\n".join(sections) + "\n"
 
@@ -1119,25 +1290,48 @@ def swift_conversions_for(enum):
 
 def swift_handle_for(protocol, boundary):
     """
-    A value behind a Swift protocol is lent to Rust where it already lives:
-    Rust receives its address and one C function per protocol method. Nothing
-    is allocated, and the address is only good until the call returns.
+    The two ways a value behind a Swift protocol reaches Rust.
+
+    Lent: Rust receives the address the value already lives at and one C
+    function per protocol method. Nothing is allocated, and the address is only
+    good until the call returns.
+
+    Kept: the value is boxed and retained, so Rust may call it at any later
+    time, and Rust calls the release function when it drops the box.
     """
-    name = protocol.name
-    methods = ",\n".join(
-        f"        {snake_case(m.name)}: {swift_answer_for(m, name, boundary)}" for m in protocol.methods
+    name, box = protocol.name, f"Interop{protocol.name}Box"
+    lent_value = f"instance!.assumingMemoryBound(to: (any {name}).self).pointee"
+    kept_value = f"Unmanaged<{box}>.fromOpaque(instance!).takeUnretainedValue().value"
+    lent_methods = ",\n".join(
+        f"        {snake_case(m.name)}: {swift_answer_for(m, lent_value, boundary)}" for m in protocol.methods
+    )
+    kept_methods = "".join(
+        f"        {snake_case(m.name)}: {swift_answer_for(m, kept_value, boundary)},\n" for m in protocol.methods
     )
     return (
         f"private func interopHandle(at value: UnsafePointer<any {name}>) -> Interop{name} {{\n"
         f"    return Interop{name}(\n"
         "        interop_instance: UnsafeRawPointer(value),\n"
-        f"{methods}\n"
+        f"{lent_methods}\n"
+        "    )\n"
+        "}\n\n"
+        f"private final class {box} {{\n"
+        f"    let value: any {name}\n\n"
+        f"    init(_ value: any {name}) {{\n"
+        "        self.value = value\n"
+        "    }\n"
+        "}\n\n"
+        f"private func interopBoxedHandle(owning value: any {name}) -> InteropBoxed{name} {{\n"
+        f"    return InteropBoxed{name}(\n"
+        f"        interop_instance: UnsafeRawPointer(Unmanaged.passRetained({box}(value)).toOpaque()),\n"
+        f"{kept_methods}"
+        f"        interop_release: {{ instance in Unmanaged<{box}>.fromOpaque(instance!).release() }}\n"
         "    )\n"
         "}"
     )
 
 
-def swift_answer_for(method, protocol_name, boundary):
+def swift_answer_for(method, value, boundary):
     """The closure Rust calls for one protocol method: find the value, call it, hand back the answer."""
     answer_by_address = is_shared(method.returns, boundary)
     received = ["instance"] + (["interopResult"] if answer_by_address else []) + [p.name for p in method.parameters]
@@ -1145,7 +1339,6 @@ def swift_answer_for(method, protocol_name, boundary):
         (f"{p.label}: " if p.label else "") + swift_method_argument(p, boundary)
         for p in method.parameters
     )
-    value = f"instance!.assumingMemoryBound(to: (any {protocol_name}).self).pointee"
     answer = f"{value}.{method.name}({arguments})"
     if answer_by_address:
         answer = f"interopResult!.pointee = {answer}"
@@ -1203,6 +1396,8 @@ def swift_value_leaving(parameter, boundary):
         return f"{name}.interopRaw"
     if is_protocol_reference(parameter.type):
         return f"interopHandle(at: {name}Pointer)"
+    if is_boxed_protocol(parameter.type):
+        return f"interopBoxedHandle(owning: {name})"
     if parameter.type == "&str":
         return f"interopText({name}Bytes)"
     if is_shared(parameter.type, boundary):
@@ -1212,36 +1407,96 @@ def swift_value_leaving(parameter, boundary):
     return name
 
 
-def swift_wrapper_for(function, boundary):
-    result_by_address = is_shared(function.returns, boundary)
-    parameters = ", ".join(
+def swift_parameters_of(function, boundary):
+    return ", ".join(
         f"{'_ ' if index == 0 else ''}{lower_camel(p.name)}: {swift_type(p.type, boundary)}"
         for index, p in enumerate(function.parameters)
     )
-    arguments = ["&interopResult"] if result_by_address else []
-    arguments += [swift_value_leaving(p, boundary) for p in function.parameters]
-    call = swift_value_arriving(
-        f"{symbol_for(function)}({', '.join(arguments)})",
-        "()" if result_by_address else function.returns,
-        boundary,
-    )
+
+
+def swift_wrapper_for(function, boundary):
     returns = "" if function.returns == "()" else f" -> {swift_type(function.returns, boundary)}"
-    lines = [
-        f"    var {lower_camel(p.name)} = {lower_camel(p.name)}"
-        for p in function.parameters if p.type == "&str"
-    ]
-    body = swift_lending_scopes_around(call, function.parameters, boundary, depth=1)
-    if result_by_address:
-        lines += [f"    var interopResult = {function.returns}()", f"    {body}", "    return interopResult"]
-    elif function.returns == "()":
-        lines.append(f"    {body}")
-    else:
-        lines.append(f"    return {body}")
+    body = swift_statements_calling(symbol_for(function), [], function, boundary, depth=1)
     return (
         f"/// Implemented in Rust: `{function.module}::{function.name}`.\n"
-        f"func {lower_camel(function.name)}({parameters}){returns} {{\n"
-        + "\n".join(lines) + "\n}"
+        f"func {lower_camel(function.name)}({swift_parameters_of(function, boundary)}){returns} {{\n"
+        f"{body}"
+        "}"
     )
+
+
+def swift_statements_calling(symbol, leading_arguments, function, boundary, depth, wrapping=None):
+    """
+    The body of a Swift function that forwards to a Rust symbol: copies of any
+    strings that will be lent, the call inside its lending scopes, and the
+    result on its way out. `wrapping` turns the call's value into something
+    else, as a constructor does.
+    """
+    indent = "    " * depth
+    result_by_address = is_shared(function.returns, boundary)
+    arguments = list(leading_arguments) + (["&interopResult"] if result_by_address else [])
+    arguments += [swift_value_leaving(p, boundary) for p in function.parameters]
+    raw_call = f"{symbol}({', '.join(arguments)})"
+    converts = function.returns if not (result_by_address or wrapping) else "()"
+    call = swift_value_arriving(raw_call, converts, boundary)
+    scoped = swift_lending_scopes_around(call, function.parameters, boundary, depth)
+
+    lines = [
+        f"var {lower_camel(p.name)} = {lower_camel(p.name)}"
+        for p in function.parameters if p.type == "&str"
+    ]
+    if wrapping:
+        lines.append(wrapping(scoped))
+    elif result_by_address:
+        lines += [f"var interopResult = {function.returns}()", scoped, "return interopResult"]
+    elif function.returns == "()":
+        lines.append(scoped)
+    else:
+        lines.append(f"return {scoped}")
+    return "".join(f"{indent}{line}\n" for line in lines)
+
+
+def swift_class_for(an_object, boundary):
+    """
+    A Swift class that owns one Rust object. Rust's `new` becomes `init`; any
+    other constructor becomes a static function. When the last reference to the
+    class goes, the Rust object is released.
+    """
+    members = [
+        "    private let rustObject: UnsafeMutableRawPointer\n\n"
+        "    private init(owning rustObject: UnsafeMutableRawPointer) {\n"
+        "        self.rustObject = rustObject\n"
+        "    }\n\n"
+        "    deinit {\n"
+        f"        {object_symbol(an_object, 'release')}(rustObject)\n"
+        "    }\n"
+    ]
+    members += [swift_constructor_for(c, an_object, boundary) for c in an_object.constructors]
+    members += [swift_method_for(m, an_object, boundary) for m in an_object.methods]
+    return (
+        f"/// Owns a Rust `{an_object.module}::{an_object.name}`.\n"
+        f"final class {an_object.name} {{\n" + "\n".join(members) + "}"
+    )
+
+
+def swift_constructor_for(constructor, an_object, boundary):
+    symbol = object_symbol(an_object, constructor.name)
+    parameters = swift_parameters_of(constructor, boundary)
+    if constructor.name == "new":
+        declaration = f"convenience init({parameters})"
+        wrapping = lambda made: f"self.init(owning: {made})"
+    else:
+        declaration = f"static func {lower_camel(constructor.name)}({parameters}) -> {an_object.name}"
+        wrapping = lambda made: f"return {an_object.name}(owning: {made})"
+    body = swift_statements_calling(symbol, [], constructor, boundary, depth=2, wrapping=wrapping)
+    return f"    {declaration} {{\n{body}    }}\n"
+
+
+def swift_method_for(method, an_object, boundary):
+    returns = "" if method.returns == "()" else f" -> {swift_type(method.returns, boundary)}"
+    symbol = object_symbol(an_object, method.name)
+    body = swift_statements_calling(symbol, ["rustObject"], method, boundary, depth=2)
+    return f"    func {lower_camel(method.name)}({swift_parameters_of(method, boundary)}){returns} {{\n{body}    }}\n"
 
 
 def swift_lending_scopes_around(call, parameters, boundary, depth):

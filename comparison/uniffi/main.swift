@@ -47,3 +47,23 @@ measure("list_out_1k", calls: 20_000, unitsPerCall: 1_000) { _ in
 measure("list_out_10k", calls: 2_000, unitsPerCall: 10_000) { _ in
     makePoints(count: 10_000).count
 }
+
+final class Tally: Listener, @unchecked Sendable {
+    var total = 0
+
+    func changed(value: Int32) {
+        total &+= Int(value)
+    }
+}
+
+let tally = Tally()
+let counter = Counter(listener: tally)
+
+measure("object_method", calls: 20_000_000) { _ in
+    Int(counter.add(amount: 1))
+}
+
+measure("stored_callback", calls: 2_000, unitsPerCall: 1_000) { _ in
+    counter.notify(times: 1_000)
+    return tally.total
+}

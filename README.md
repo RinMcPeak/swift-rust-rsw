@@ -80,6 +80,10 @@ top-level Swift statements belong in `main.swift` or `main.rsw`.
     &[T] parameter     on a Rust // @interop function        the Swift array's storage is lent, no copy
     Vec<T>             returned by Rust                      one copy into a Swift array
     Rust pub struct    // @interop, returned to Swift        converted field by field
+    Rust object        // @interop object on a struct        Swift holds it as a class; one
+                                                             call per method, nothing copied
+    Box<dyn Protocol>  on a Rust // @interop function        the Swift value is boxed once and
+                       or constructor                        kept until Rust drops it
     Rust pub fn        // @interop                           callable from Swift
 
 Shared structs are handed over by address rather than by value. swiftc and
@@ -89,6 +93,46 @@ merged build from inlining the call; an address looks the same from both sides.
 The one copy for a String cannot be removed: a Swift String must own its storage,
 and so must a Rust one. A Rust function that only reads text should take `&str`. Lists follow the
 same rule, and hold scalars or shared structs.
+
+## Objects and callbacks that outlive a call
+
+A Rust struct marked `// @interop object` becomes a Swift class. The marked
+functions in its `impl` block become the class's members: `new` becomes `init`,
+any other function returning `Self` becomes a static function, and functions
+taking `&self` become methods. The Rust object lives until the Swift class is
+deallocated.
+
+    --- swift
+    // @interop
+    protocol Listener {
+        func changed(_ value: Int32)
+    }
+
+    --- rust
+    // @interop object
+    pub struct Counter {
+        value: AtomicI64,
+        listener: Box<dyn Listener>,
+    }
+
+    impl Counter {
+        // @interop
+        pub fn new(listener: Box<dyn Listener>) -> Self { ... }
+
+        // @interop
+        pub fn add(&self, amount: i64) -> i64 { ... }
+    }
+
+Swift then writes `let counter = Counter(tally)` and `counter.add(1)`.
+
+`Box<dyn Listener>` is how Rust keeps a Swift value: it may store the box and
+call it at any later time, from any thread, and the Swift value is released
+when the box is dropped. `&dyn Listener` remains the cheaper form for a value
+that is only needed during the call.
+
+Methods take `&self`, never `&mut self`, because Swift may call an object from
+any thread; state that changes sits behind a `Mutex` or an atomic. The build
+fails if the object's type is not `Send + Sync`.
 
 ## How a call crosses
 

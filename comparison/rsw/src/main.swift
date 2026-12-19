@@ -41,3 +41,15 @@ measure("list_out_1k", calls: 20_000, unitsPerCall: 1_000) { _ in
 measure("list_out_10k", calls: 2_000, unitsPerCall: 10_000) { _ in
     makePoints(10_000).count
 }
+
+let tally = Tally()
+let counter = Counter(tally)
+
+measure("object_method", calls: 20_000_000) { _ in
+    Int(counter.add(1))
+}
+
+measure("stored_callback", calls: 2_000, unitsPerCall: 1_000) { _ in
+    counter.notify(1_000)
+    return tally.total
+}
