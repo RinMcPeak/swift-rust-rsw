@@ -84,6 +84,10 @@ func measureAwaitedCalls() async {
     await measureAwaiting("async_woken", calls: 500_000) { index in
         Int(try! await addOnceWoken(a: Int32(truncatingIfNeeded: index), b: 7))
     }
+
+    await measureAwaiting("async_may_fail", calls: 500_000) { index in
+        Int((try? await checkedDivideLater(a: Int32(truncatingIfNeeded: index), b: 7)) ?? -1)
+    }
 }
 
 await measureAwaitedCalls()

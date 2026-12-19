@@ -28,3 +28,4 @@ print("Lowest point, Swift's gradient and Rust's threads: \(describe(lowest))")
 askEveryWorkspaceQuestion()
 
 await askRustTwoSlowQuestions()
+await giveUpOnASlowQuestion()

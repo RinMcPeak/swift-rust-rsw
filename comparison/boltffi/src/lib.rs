@@ -118,3 +118,11 @@ pub async fn add_once_woken(a: i32, b: i32) -> i32 {
     WokenOnce { woken: false }.await;
     a.wrapping_add(b)
 }
+
+#[export]
+pub async fn checked_divide_later(a: i32, b: i32) -> Result<i32, MathError> {
+    if b == 0 {
+        return Err(MathError::DivideByZero);
+    }
+    Ok(a / b)
+}

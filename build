@@ -97,7 +97,10 @@ What can cross:
     async fn     a Rust `async fn`, plain or an object's method, is an `async`
                  function in Swift. Swift drives the Rust future, so Rust
                  needs no runtime of its own for it. Lent parameters are
-                 copied, because the function outlives the call that starts it
+                 copied, because the function outlives the call that starts it.
+                 One that returns a Result can be cancelled: cancelling the
+                 Swift task drops the Rust future, and the call throws
+                 CancellationError
 """
 
 import ctypes
@@ -530,6 +533,15 @@ def value_type_of(returns):
     return fallible.group(1) if fallible else returns
 
 
+def can_be_cancelled(function):
+    """
+    Cancelling ends a call without the value it promised, and the only way a
+    Swift function can end like that is by throwing. So the async functions
+    that can be cancelled are the ones that can already fail.
+    """
+    return function.is_async and error_type_of(function.returns) is not None
+
+
 def any_async_crossing(boundary):
     methods = [method for an_object in boundary.objects for method in an_object.methods]
     return any(function.is_async for function in boundary.functions + methods)
@@ -680,7 +692,10 @@ typedef struct {
 
 C_ASYNC_TYPES = """\
 /* What Rust calls when a poll has an answer: the future is ready, or it is worth polling again. */
-typedef void (*InteropResume)(void *waiting, bool ready);"""
+typedef void (*InteropResume)(void *waiting, bool ready);
+
+/* How an async call that can fail ended, as its complete function reports it: 0 failed, 1 succeeded, 2 cancelled. */
+typedef int32_t InteropEnding;"""
 
 C_LIST_TYPES = """\
 /* A borrowed run of values, valid only for the length of the call it is passed to. */
@@ -741,17 +756,21 @@ def c_declarations_of_callable(symbol, function, boundary, leading=()):
     """
     An ordinary function is one declaration. An async one is three: starting it
     takes the parameters and returns the future, polling drives it, and
-    completing it hands over the result the way an ordinary call would.
+    completing it hands over the result the way an ordinary call would. One
+    that can be cancelled has a fourth, and its complete function reports
+    which of three ways the call ended.
     """
     if not function.is_async:
         parameters = c_parameters_of(function, boundary, leading) or "void"
         return [f"{c_return_of(function.returns, boundary)} {symbol}({parameters});"]
     started, completed = function._replace(returns="()"), function._replace(parameters=[])
+    cancellable = can_be_cancelled(function)
+    ending = "InteropEnding" if cancellable else c_return_of(function.returns, boundary)
     return [
         f"void *{symbol}({c_parameters_of(started, boundary, leading) or 'void'});",
         f"void {symbol}_poll(void *future, InteropResume resume, void *waiting);",
-        f"{c_return_of(function.returns, boundary)} {symbol}_complete"
-        f"({c_parameters_of(completed, boundary, leading=['void *future'])});",
+        *([f"void {symbol}_cancel(void *future);"] if cancellable else []),
+        f"{ending} {symbol}_complete({c_parameters_of(completed, boundary, leading=['void *future'])});",
     ]
 
 
@@ -1066,32 +1085,48 @@ def rust_functions_for_callable(symbol, function, boundary, call, leading=(), bo
 
 def rust_future_functions_for(symbol, function, boundary, call, leading, owning):
     """
-    Start, poll and complete for one async function. The future outlives the
-    call that starts it, so everything it needs is owned before it is made: a
-    lent string or slice is copied here, and an object gains another owner.
+    Start, poll and complete for one async function, and cancel for one that
+    can be cancelled. The future outlives the call that starts it, so
+    everything it needs is owned before it is made: a lent string or slice is
+    copied here, and an object gains another owner.
     """
-    output = rust_spelling_in_glue(function.returns, boundary)
+    future = f"InteropFuture::<{rust_spelling_in_glue(function.returns, boundary)}>"
     arrivals = [rust_owned_arrival_of(parameter, boundary) for parameter in function.parameters]
     owned = [statement for statement, _ in arrivals if statement]
     arguments = ", ".join(argument for _, argument in arrivals)
     started, completed = function._replace(returns="()"), function._replace(parameters=[])
-    finished = f"unsafe {{ InteropFuture::<{output}>::complete(future) }}"
-    return "\n\n".join([
+    functions = [
         rust_exported_function(
             symbol, rust_parameters_of(started, boundary, leading), " -> *mut c_void",
             list(owning) + owned + [f"InteropFuture::starting(async move {{ {call(arguments)}.await }})"],
         ),
         rust_exported_function(
             f"{symbol}_poll", "future: *mut c_void, resume: InteropResume, waiting: *mut c_void", "",
-            [f"unsafe {{ InteropFuture::<{output}>::poll(future, resume, waiting) }}"],
+            [f"unsafe {{ {future}::poll(future, resume, waiting) }}"],
         ),
-        rust_exported_function(
+    ]
+    if can_be_cancelled(function):
+        ended = f"unsafe {{ {future}::complete_unless_cancelled(future) }}"
+        functions += [
+            rust_exported_function(
+                f"{symbol}_cancel", "future: *mut c_void", "", [f"unsafe {{ {future}::cancel(future) }}"],
+            ),
+            rust_exported_function(
+                f"{symbol}_complete",
+                rust_parameters_of(completed, boundary, leading=["future: *mut c_void"]),
+                " -> InteropEnding",
+                [rust_match_on_outcome_of(ended, function.returns, boundary, may_be_cancelled=True)],
+            ),
+        ]
+    else:
+        finished = f"unsafe {{ {future}::complete(future) }}"
+        functions.append(rust_exported_function(
             f"{symbol}_complete",
             rust_parameters_of(completed, boundary, leading=["future: *mut c_void"]),
             rust_return_of(function.returns, boundary),
             rust_statements_returning(finished, function.returns, boundary),
-        ),
-    ])
+        ))
+    return "\n\n".join(functions)
 
 
 def rust_owned_arrival_of(parameter, boundary):
@@ -1120,27 +1155,35 @@ def rust_statements_returning(call, returns, boundary):
     return [rust_value_leaving(call, returns, boundary)]
 
 
-def rust_match_on_outcome_of(call, returns, boundary):
-    """Writes the value or the error through the caller's pointers and reports which it was."""
+def rust_match_on_outcome_of(call, returns, boundary, may_be_cancelled=False):
+    """
+    Writes the value or the error through the caller's pointers and reports
+    which it was. A call that may have been cancelled has a third outcome, in
+    which nothing is written.
+    """
     value_type, error_type = value_type_of(returns), error_type_of(returns)
+    succeeded, failed = ("INTEROP_SUCCEEDED", "INTEROP_FAILED") if may_be_cancelled else ("true", "false")
+    finished = "Some({})" if may_be_cancelled else "{}"
     if value_type == "()":
-        on_success = "Ok(()) => true,"
+        on_success = f"{finished.format('Ok(())')} => {succeeded},"
     else:
         value = rust_value_leaving("value", value_type, boundary)
         on_success = (
-            "Ok(value) => {\n"
+            f"{finished.format('Ok(value)')} => {{\n"
             f"            unsafe {{ interop_result.write({value}) }};\n"
-            "            true\n"
+            f"            {succeeded}\n"
             "        }"
         )
     error = rust_value_leaving("error", error_type, boundary)
+    on_cancellation = "        None => INTEROP_CANCELLED,\n" if may_be_cancelled else ""
     return (
         f"match {call} {{\n"
         f"        {on_success}\n"
-        "        Err(error) => {\n"
+        f"        {finished.format('Err(error)')} => {{\n"
         f"            unsafe {{ interop_error.write({error}) }};\n"
-        "            false\n"
+        f"            {failed}\n"
         "        }\n"
+        f"{on_cancellation}"
         "    }"
     )
 
@@ -1201,6 +1244,7 @@ def rust_list_release_for(element_type):
 RUST_ASYNC_SUPPORT = """\
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 use std::task::{Context, Poll, Wake, Waker};
 
@@ -1213,18 +1257,28 @@ use std::task::{Context, Poll, Wake, Waker};
  to be woken, at which point Swift polls again. Once a poll reports the future
  ready, Swift completes it, which hands over the output and frees the future.
 
- Cancelling the Swift task does not reach the future; it runs to its end.
+ Cancelling the Swift task asks for one more poll, and that poll drops the Rust
+ future instead of running it. Dropping is what cancellation means in Rust:
+ whatever the future was waiting on is let go of. The poll then reports the
+ future ready, and completing it tells Swift there is no output.
 */
 pub type InteropResume = extern "C" fn(*mut c_void, bool);
+
+pub type InteropEnding = i32;
+const INTEROP_FAILED: InteropEnding = 0;
+const INTEROP_SUCCEEDED: InteropEnding = 1;
+const INTEROP_CANCELLED: InteropEnding = 2;
 
 pub struct InteropFuture<Output> {
     progress: Mutex<Progress<Output>>,
     waiting: Mutex<Waiting>,
+    cancel_requested: AtomicBool,
 }
 
 enum Progress<Output> {
     Running(Pin<Box<dyn Future<Output = Output> + Send>>),
     Finished(Output),
+    Cancelled,
     HandedOver,
 }
 
@@ -1244,22 +1298,30 @@ impl<Output: Send + 'static> InteropFuture<Output> {
         let started = Arc::new(Self {
             progress: Mutex::new(Progress::Running(Box::pin(future))),
             waiting: Mutex::new(Waiting::Nobody),
+            cancel_requested: AtomicBool::new(false),
         });
         Arc::into_raw(started) as *mut c_void
     }
 
     unsafe fn poll(handle: *mut c_void, resume: InteropResume, swift: *mut c_void) {
         let future = another_owner_of::<Self>(handle);
-        if future.runs_to_its_end() {
+        if future.has_nothing_left_to_wait_for() {
             resume(swift, true);
         } else {
             future.waits_for_a_wake(resume, swift);
         }
     }
 
-    /* Runs the future until it finishes or has to wait; true once the output is in. */
-    fn runs_to_its_end(self: &Arc<Self>) -> bool {
+    /* Runs the future until it finishes or has to wait, unless it has been cancelled, in which case it is dropped. */
+    fn has_nothing_left_to_wait_for(self: &Arc<Self>) -> bool {
         let mut progress = self.progress.lock().unwrap();
+        if !matches!(*progress, Progress::Running(_)) {
+            return true;
+        }
+        if self.cancel_requested.load(std::sync::atomic::Ordering::Acquire) {
+            *progress = Progress::Cancelled;
+            return true;
+        }
         let Progress::Running(future) = &mut *progress else { return true };
         let waker = Waker::from(Arc::clone(self));
         match future.as_mut().poll(&mut Context::from_waker(&waker)) {
@@ -1282,18 +1344,8 @@ impl<Output: Send + 'static> InteropFuture<Output> {
         }
     }
 
-    unsafe fn complete(handle: *mut c_void) -> Output {
-        let future = Arc::from_raw(handle as *const Self);
-        let finished = std::mem::replace(&mut *future.progress.lock().unwrap(), Progress::HandedOver);
-        match finished {
-            Progress::Finished(output) => output,
-            _ => panic!("Swift completes a future once, after a poll has reported it ready"),
-        }
-    }
-}
-
-impl<Output: Send + 'static> Wake for InteropFuture<Output> {
-    fn wake(self: Arc<Self>) {
+    /* Resumes Swift if it is suspended on this future; otherwise leaves word for the poll that is running. */
+    fn tells_whoever_waits(&self) {
         let mut waiting = self.waiting.lock().unwrap();
         let waited = std::mem::replace(&mut *waiting, Waiting::WokenEarly);
         if let Waiting::Swift(resume, swift) = waited {
@@ -1301,6 +1353,42 @@ impl<Output: Send + 'static> Wake for InteropFuture<Output> {
             drop(waiting);
             resume(swift, false);
         }
+    }
+
+    /*
+     Called while Swift still holds the future, from whichever thread cancelled
+     the task. Nothing is dropped here: the future may be in the middle of a
+     poll on another thread, so the next poll does it.
+    */
+    unsafe fn cancel(handle: *mut c_void) {
+        let future = &*(handle as *const Self);
+        future.cancel_requested.store(true, std::sync::atomic::Ordering::Release);
+        future.tells_whoever_waits();
+    }
+
+    /* Frees the future and hands over its output, or nothing if it was cancelled before it finished. */
+    unsafe fn complete_unless_cancelled(handle: *mut c_void) -> Option<Output> {
+        let future = Arc::from_raw(handle as *const Self);
+        let ended = std::mem::replace(&mut *future.progress.lock().unwrap(), Progress::HandedOver);
+        match ended {
+            Progress::Finished(output) => Some(output),
+            Progress::Cancelled => None,
+            _ => panic!("Swift completes a future once, after a poll has reported it ready"),
+        }
+    }
+
+    unsafe fn complete(handle: *mut c_void) -> Output {
+        Self::complete_unless_cancelled(handle).expect("only a function that can fail is ever cancelled")
+    }
+}
+
+impl<Output: Send + 'static> Wake for InteropFuture<Output> {
+    fn wake(self: Arc<Self>) {
+        self.tells_whoever_waits();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.tells_whoever_waits();
     }
 }
 
@@ -1437,7 +1525,11 @@ private func interopReady(_ poll: (UnsafeMutableRawPointer) -> Void) async -> Bo
     return await withUnsafeContinuation { (continuation: UnsafeContinuation<Bool, Never>) in
         poll(unsafeBitCast(continuation, to: UnsafeMutableRawPointer.self))
     }
-}"""
+}
+
+/* How Rust says an async call that can fail ended; anything else is a failure. */
+private let interopSucceeded: InteropEnding = 1
+private let interopCancelled: InteropEnding = 2"""
 
 
 SWIFT_ERROR_SUPPORT = """\
@@ -1714,31 +1806,52 @@ def swift_statements_awaiting(symbol, leading_arguments, function, boundary, dep
     """
     The body of an async Swift function: start the Rust future, poll until it
     is ready, then complete it exactly as an ordinary call would return.
+
+    A function that can be cancelled polls inside a cancellation handler. The
+    handler is in place only while polling, so Rust is never told about a
+    cancellation after the future has been completed and freed. The future's
+    address reaches the handler as a number, because the handler may run on
+    another thread and Swift does not let a pointer be captured for that.
     """
     indent = "    " * depth
     arguments = list(leading_arguments) + [swift_value_leaving(p, boundary) for p in function.parameters]
     start = swift_lending_scopes_around(f"{symbol}({', '.join(arguments)})", function.parameters, boundary, depth)
-    lines = [
-        f"var {lower_camel(p.name)} = {lower_camel(p.name)}"
-        for p in function.parameters if p.type == "&str"
-    ]
-    lines += [
-        f"let interopFuture = {start}",
+    polling = [
         "var interopFinished = false",
         "while !interopFinished {",
         f"    interopFinished = await interopReady {{ {symbol}_poll(interopFuture, interopResume, $0) }}",
         "}",
     ]
+    lines = [
+        f"var {lower_camel(p.name)} = {lower_camel(p.name)}"
+        for p in function.parameters if p.type == "&str"
+    ]
+    lines.append(f"let interopFuture = {start}")
     completed = function._replace(parameters=[], is_async=False)
-    finishing = swift_statements_calling(f"{symbol}_complete", ["interopFuture"], completed, boundary, depth)
+    if can_be_cancelled(function):
+        lines += [
+            "let interopFutureAddress = UInt(bitPattern: interopFuture)",
+            "await withTaskCancellationHandler {",
+            *(f"    {line}" for line in polling),
+            "} onCancel: {",
+            f"    {symbol}_cancel(UnsafeMutableRawPointer(bitPattern: interopFutureAddress))",
+            "}",
+        ]
+        finishing = swift_statements_calling_fallible(
+            f"{symbol}_complete", ["interopFuture"], completed, boundary, depth, may_be_cancelled=True
+        )
+    else:
+        lines += polling
+        finishing = swift_statements_calling(f"{symbol}_complete", ["interopFuture"], completed, boundary, depth)
     return "".join(f"{indent}{line}\n" for line in lines) + finishing
 
 
-def swift_statements_calling_fallible(symbol, leading_arguments, function, boundary, depth):
+def swift_statements_calling_fallible(symbol, leading_arguments, function, boundary, depth, may_be_cancelled=False):
     """
     The body of a Swift function whose Rust side returns a Result. Rust reports
     success or failure; the value or the error is waiting in the variable whose
-    address it was given.
+    address it was given. A call that may have been cancelled can also end with
+    neither, which Swift reports the way it reports any cancelled work.
     """
     indent = "    " * depth
     value_type, error_type = value_type_of(function.returns), error_type_of(function.returns)
@@ -1760,13 +1873,24 @@ def swift_statements_calling_fallible(symbol, leading_arguments, function, bound
     ]
     if has_value:
         lines.append(f"var interopResult = {swift_carrier_type(value_type, boundary)}()")
-    lines += [
-        f"var interopError = {swift_carrier_type(error_type, boundary)}()",
-        f"let succeeded = {scoped}",
-        "guard succeeded else {",
-        f"    throw {thrown}",
-        "}",
-    ]
+    lines.append(f"var interopError = {swift_carrier_type(error_type, boundary)}()")
+    if may_be_cancelled:
+        lines += [
+            f"let interopEnding = {scoped}",
+            "if interopEnding == interopCancelled {",
+            "    throw CancellationError()",
+            "}",
+            "guard interopEnding == interopSucceeded else {",
+            f"    throw {thrown}",
+            "}",
+        ]
+    else:
+        lines += [
+            f"let succeeded = {scoped}",
+            "guard succeeded else {",
+            f"    throw {thrown}",
+            "}",
+        ]
     if has_value:
         lines.append(f"return {swift_value_arriving('interopResult', value_type, boundary)}")
     return "".join(f"{indent}{line}\n" for line in lines)

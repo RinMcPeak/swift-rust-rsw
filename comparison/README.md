@@ -36,6 +36,7 @@ take seconds.
     a call that can fail                 checked_divide(a, b), once succeeding and once failing
     an awaited call, ready at once       add_later(a, b), an async fn with nothing to wait for
     an awaited call, woken once          add_once_woken(a, b), which has to wait and be woken first
+    an awaited call that can fail        checked_divide_later(a, b), succeeding
 
 Each folder is a complete small project. The Rust function bodies are the same
 in all three, and `Harness.swift` times them all identically. Only the bridge
@@ -54,10 +55,11 @@ differs.
   that really comes from another thread adds the operating system's hand-over
   between threads, which costs far more than any of these bridges and is the
   same for all of them.
-- BoltFFI passes a Swift task's cancellation on to Rust and the .rsw tool does
-  not, so part of BoltFFI's cost in the awaited rows buys something the .rsw
-  tool does not have.
+- Cancellation differs between the three. BoltFFI makes every awaited call
+  cancellable, so all three of its awaited rows pay for that. The .rsw tool
+  makes a call cancellable when it can fail, so only its last awaited row pays.
+  UniFFI does not pass a Swift task's cancellation on to Rust at all.
 - These are tiny calls, chosen to expose bridge overhead. In an app, a call
   that does real work on either side makes most of these differences vanish.
 - Speed is one criterion. This does not measure what each tool can express:
-  cancellation, streams, richer types, other languages.
+  streams, richer types, other languages.

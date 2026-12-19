@@ -43,6 +43,7 @@ BENCHMARKS = [
     ("may_fail_error", "a call that can fail, failing"),
     ("async_ready", "an awaited call, ready at once"),
     ("async_woken", "an awaited call, woken once"),
+    ("async_may_fail", "an awaited call that can fail"),
 ]
 
 

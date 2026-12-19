@@ -65,7 +65,7 @@ top-level Swift statements belong in `main.swift` or `main.rsw`.
     src/shapes.rsw     a shared struct, a Swift protocol, a Rust struct and functions
     src/descent.rsw    Swift's compiler-made gradient driving Rust's parallel search
     src/workspace.rsw  questions about a node graph: Apple's language model plus a Rust graph crate
-    src/later.rsw      slow work in Rust that Swift awaits
+    src/later.rsw      slow work in Rust that Swift awaits, and gives up on
     two-file-version/   the earlier form of the examples, as separate .swift and .rs files
     extras/             a variant of the descent example that builds with Xcode's toolchain alone
     comparison/         timing the same calls through this tool, BoltFFI and UniFFI
@@ -91,7 +91,8 @@ top-level Swift statements belong in `main.swift` or `main.rsw`.
     Result<T, E>       returned by Rust                      the Swift function throws; nothing
                                                              is allocated when it succeeds
     Rust async fn      // @interop                           an async function in Swift; two
-                                                             small allocations per call
+                                                             small allocations per call. One
+                                                             that returns a Result can be cancelled
     Rust pub fn        // @interop                           callable from Swift
 
 Shared structs are handed over by address rather than by value. swiftc and
@@ -181,6 +182,31 @@ task so that it polls again. Rust needs no async runtime of its own for this.
 A future that relies on one, such as a tokio timer or socket, still has to be
 given that runtime on the Rust side.
 
+### Cancelling
+
+An async function that returns a `Result` can be cancelled from Swift.
+
+    --- rust
+    // @interop
+    pub async fn think_slowly(question: &str, milliseconds: i64) -> Result<String, String> { ... }
+
+    --- swift
+    let asking = Task { try await thinkSlowly("what is all this for?", milliseconds: 5_000) }
+    asking.cancel()
+
+Cancelling the Swift task drops the Rust future. That is how cancellation
+works in Rust: whatever the future was waiting on, a timer, a request or a
+channel, is let go of, and every value it held is dropped. The Swift call then
+throws `CancellationError`. If the future had already finished when the
+cancellation arrived, the call returns its result as usual.
+
+Only a function that can fail can be cancelled, because a cancelled call ends
+without the value it promised, and throwing is the one way a Swift function can
+end like that. An async function with a plain return type runs to its end, as a
+Swift function that never checks for cancellation does.
+
+### What an async function may borrow
+
 An async function outlives the call that starts it, which changes what it may
 borrow:
 
@@ -261,8 +287,9 @@ followed by the answers of the workspace example below, and then
 
     Swift asked Rust two slow questions and is free while they run.
     Rust answered [144, 400] after 503 ms, the time of the slower question alone.
+    Swift gave up on a five-second question after 104 ms. Questions Rust dropped: 1
 
-where the number of milliseconds varies a little from run to run.
+where the numbers of milliseconds vary a little from run to run.
 
 ## The workspace example
 
@@ -323,8 +350,9 @@ run on dual numbers, which carry a slope along with every value. Swap it into
 ## Limits of the prototype
 
 - A section marker inside a multi-line string would be taken for a marker.
-- Cancelling a Swift task does not cancel the Rust future it is awaiting; the
-  future runs to its end and its result is discarded.
+- Only an async function that returns a `Result` can be cancelled. Rust hears
+  of a cancellation by having its future dropped; there is nothing to check
+  for in the middle of a long computation.
 - Protocol methods cannot be async or throw, so Rust cannot await Swift.
 - A panic in Rust stops the program, in an async function as in any other.
 - Shared structs hold scalars only, and their field names are used as written

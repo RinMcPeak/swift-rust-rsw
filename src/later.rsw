@@ -5,6 +5,10 @@
 // while both are worked on. Rust needs no async runtime of its own for this:
 // Swift's concurrency drives the Rust future, and the thread that finishes the
 // work wakes the Swift task that is waiting for it.
+//
+// The second half is Swift giving up on a question. Cancelling the Swift task
+// drops the Rust future, which is how Rust is told to stop, and the call
+// throws CancellationError.
 
 --- swift
 
@@ -21,9 +25,27 @@ func askRustTwoSlowQuestions() async {
     print("Rust answered \(answers) after \(milliseconds) ms, the time of the slower question alone.")
 }
 
+func giveUpOnASlowQuestion() async {
+    let started = DispatchTime.now().uptimeNanoseconds
+    let asking = Task { try await thinkSlowly("what is all this for?", milliseconds: 5_000) }
+    try? await Task.sleep(nanoseconds: 100_000_000)
+    asking.cancel()
+
+    do {
+        let answer = try await asking.value
+        print("Rust answered after all: \(answer)")
+    } catch is CancellationError {
+        let milliseconds = (DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
+        print("Swift gave up on a five-second question after \(milliseconds) ms. Questions Rust dropped: \(questionsGivenUpOn())")
+    } catch {
+        print("Rust could not answer: \(error)")
+    }
+}
+
 --- rust
 
 use futures_channel::oneshot;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -35,4 +57,47 @@ pub async fn square_slowly(value: i64, milliseconds: i64) -> i64 {
         let _ = answer.send(value * value);
     });
     answered.await.expect("the thread answers before it ends")
+}
+
+static QUESTIONS_GIVEN_UP_ON: AtomicI32 = AtomicI32::new(0);
+
+/*
+ Lives inside the future for as long as a question is being thought about. If
+ it is dropped before the answer came, the question was given up on: Swift
+ cancelled the call and the whole future was dropped, this value with it.
+*/
+struct Thinking {
+    answered: bool,
+}
+
+impl Drop for Thinking {
+    fn drop(&mut self) {
+        if !self.answered {
+            QUESTIONS_GIVEN_UP_ON.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/*
+ Returning a Result is what lets Swift cancel this call. A cancelled call ends
+ without its value, and only a function that can fail has a way to end so.
+*/
+// @interop
+pub async fn think_slowly(question: &str, milliseconds: i64) -> Result<String, String> {
+    let mut thinking = Thinking { answered: false };
+    let (answer, answered) = oneshot::channel();
+    let reply = format!("an answer to \"{question}\"");
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(milliseconds as u64));
+        let _ = answer.send(reply);
+    });
+
+    let answer = answered.await.map_err(|_| "the thinking stopped early".to_string())?;
+    thinking.answered = true;
+    Ok(answer)
+}
+
+// @interop
+pub fn questions_given_up_on() -> i32 {
+    QUESTIONS_GIVEN_UP_ON.load(Ordering::SeqCst)
 }
