@@ -71,3 +71,19 @@ measure("may_fail_error", calls: 5_000_000) { index in
         return 1
     }
 }
+
+/*
+ The awaited calls are measured from a function of their own, which belongs to
+ no actor, so that no time goes to switching between Swift's executors.
+*/
+func measureAwaitedCalls() async {
+    await measureAwaiting("async_ready", calls: 500_000) { index in
+        Int(try! await addLater(a: Int32(truncatingIfNeeded: index), b: 7))
+    }
+
+    await measureAwaiting("async_woken", calls: 500_000) { index in
+        Int(try! await addOnceWoken(a: Int32(truncatingIfNeeded: index), b: 7))
+    }
+}
+
+await measureAwaitedCalls()

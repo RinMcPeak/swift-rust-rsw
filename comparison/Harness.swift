@@ -30,5 +30,25 @@ func measure(_ name: String, calls: Int, unitsPerCall: Int = 1, _ work: (Int) ->
     print("RESULT \(name) \(nanosecondsPerUnit) \(checksum)")
 }
 
+/* The same measurement for calls that are awaited, one after another, by a single task. */
+func measureAwaiting(_ name: String, calls: Int, _ work: (Int) async -> Int) async {
+    var fastestRound = UInt64.max
+    var checksum = 0
+
+    for _ in 0..<roundsPerBenchmark {
+        checksum = 0
+        let started = DispatchTime.now().uptimeNanoseconds
+        for index in 0..<calls {
+            let answer = await work(index)
+            checksum &+= answer
+        }
+        let elapsed = DispatchTime.now().uptimeNanoseconds - started
+        fastestRound = min(fastestRound, elapsed)
+    }
+
+    let nanosecondsPerCall = Double(fastestRound) / Double(calls)
+    print("RESULT \(name) \(nanosecondsPerCall) \(checksum)")
+}
+
 /* Long enough that Swift stores it on the heap, as real text usually is. */
 let sentence = "a sentence long enough to live on the heap"

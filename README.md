@@ -11,6 +11,8 @@ one `.rsw` file under `src/`, then run one command.
 Add `--merged` to build, run or watch for the build where the glue disappears.
 
 Needs `swiftc` (Xcode or its command line tools), `cargo` and `python3`.
+The first build also compiles the tool's own scanner, which takes a minute or
+so and downloads its parsers from crates.io.
 
 The tool builds the folder it sits in. To build another project with the same
 copy, name that project's folder in `INTEROP_PROJECT`.
@@ -56,12 +58,14 @@ top-level Swift statements belong in `main.swift` or `main.rsw`.
 ## Layout
 
     build               the build tool
+    scanner/            the part of the tool that reads your sources, in Rust
     Cargo.toml          Rust essentials (static library)
     src/main.swift      program entry point, plain Swift
     src/weather.rsw    a Swift enum and the Rust functions that take it
     src/shapes.rsw     a shared struct, a Swift protocol, a Rust struct and functions
     src/descent.rsw    Swift's compiler-made gradient driving Rust's parallel search
     src/workspace.rsw  questions about a node graph: Apple's language model plus a Rust graph crate
+    src/later.rsw      slow work in Rust that Swift awaits
     two-file-version/   the earlier form of the examples, as separate .swift and .rs files
     extras/             a variant of the descent example that builds with Xcode's toolchain alone
     comparison/         timing the same calls through this tool, BoltFFI and UniFFI
@@ -86,6 +90,8 @@ top-level Swift statements belong in `main.swift` or `main.rsw`.
                        or constructor                        kept until Rust drops it
     Result<T, E>       returned by Rust                      the Swift function throws; nothing
                                                              is allocated when it succeeds
+    Rust async fn      // @interop                           an async function in Swift; two
+                                                             small allocations per call
     Rust pub fn        // @interop                           callable from Swift
 
 Shared structs are handed over by address rather than by value. swiftc and
@@ -154,6 +160,49 @@ A Rust function that returns `Result<T, E>` becomes a Swift function that
 
 Swift then writes `try checkedDivide(21, b: 7)`.
 
+## Functions that take time
+
+A Rust `async fn` becomes a Swift `async` function, and one that returns a
+`Result` becomes `async throws`. This works on plain functions and on an
+object's methods.
+
+    --- rust
+    // @interop
+    pub async fn square_slowly(value: i64, milliseconds: i64) -> i64 { ... }
+
+Swift then writes `await squareSlowly(12, milliseconds: 300)`, or starts
+several with `async let` and awaits them together, as `src/later.rsw` does.
+
+Swift drives the Rust future. Calling the function creates the future and runs
+nothing. Swift then polls it: the poll runs the Rust code until it finishes or
+has to wait. When it has to wait, the Swift task is suspended and holds no
+thread, and whatever wakes the Rust future, from whichever thread, resumes the
+task so that it polls again. Rust needs no async runtime of its own for this.
+A future that relies on one, such as a tokio timer or socket, still has to be
+given that runtime on the Rust side.
+
+An async function outlives the call that starts it, which changes what it may
+borrow:
+
+- `&str` and `&[T]` parameters are copied once when the call starts.
+- A protocol value is taken as `Box<dyn Name>`; `&dyn Name` is refused.
+- A method keeps its object alive until the future finishes, even if Swift lets
+  go of the object first.
+
+## How the sources are read
+
+The scanner in `scanner/` finds what is marked. It parses Rust with `syn`, the
+parser Rust's own macros are written with, and Swift with tree-sitter, and it
+reads every signature from the syntax tree. A marker that sits where nothing
+can cross is reported with its file and line, as is anything the boundary
+cannot carry yet:
+
+    src/weather.rsw:17: `typical_celsius` has to be `pub` for the generated glue to call it
+
+All such problems are listed together, so one build shows everything there is
+to fix. `build` compiles the scanner when it is missing or its source has
+changed.
+
 ## How a call crosses
 
     main.swift  measure(circle, unit: "metres")
@@ -198,6 +247,13 @@ may be and still be folded into its Swift caller.
     Rust measured a rectangle covering 12.00 square metres. Large: true
     Shared Size from Rust: 4.0 x 4.0, doubled: 8.0 x 8.0
     Lowest point, Swift's gradient and Rust's threads: x = -1.3008, height = -3.5139
+
+followed by the answers of the workspace example below, and then
+
+    Swift asked Rust two slow questions and is free while they run.
+    Rust answered [144, 400] after 503 ms, the time of the slower question alone.
+
+where the number of milliseconds varies a little from run to run.
 
 ## The workspace example
 
@@ -256,9 +312,11 @@ run on dual numbers, which carry a slope along with every value. Swap it into
 
 ## Limits of the prototype
 
-Signatures are read with regular expressions, not a real parser.
-
 - A section marker inside a multi-line string would be taken for a marker.
+- Cancelling a Swift task does not cancel the Rust future it is awaiting; the
+  future runs to its end and its result is discarded.
+- Protocol methods cannot be async or throw, so Rust cannot await Swift.
+- A panic in Rust stops the program, in an async function as in any other.
 - Shared structs hold scalars only, and their field names are used as written
   in both languages.
 - Protocols: Rust may use the value only for the length of the call, and may

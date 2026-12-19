@@ -34,6 +34,8 @@ take seconds.
     a method on a long-lived object      counter.add(1) on a Rust object Swift holds
     Rust calling a callback it kept      the object calls the listener it was built with; cost per callback
     a call that can fail                 checked_divide(a, b), once succeeding and once failing
+    an awaited call, ready at once       add_later(a, b), an async fn with nothing to wait for
+    an awaited call, woken once          add_once_woken(a, b), which has to wait and be woken first
 
 Each folder is a complete small project. The Rust function bodies are the same
 in all three, and `Harness.swift` times them all identically. Only the bridge
@@ -46,7 +48,16 @@ differs.
 - The callback row is not like for like. The .rsw tool lends Swift a protocol
   value, BoltFFI takes a closure, and UniFFI takes an object behind a trait.
   Each is the natural way to do it in that tool.
+- The awaited rows measure what each bridge adds to an async call: creating
+  the Rust future, polling it from Swift and collecting the result. In the
+  woken row the future wakes itself, so no second thread is involved. A wake
+  that really comes from another thread adds the operating system's hand-over
+  between threads, which costs far more than any of these bridges and is the
+  same for all of them.
+- BoltFFI passes a Swift task's cancellation on to Rust and the .rsw tool does
+  not, so part of BoltFFI's cost in the awaited rows buys something the .rsw
+  tool does not have.
 - These are tiny calls, chosen to expose bridge overhead. In an app, a call
   that does real work on either side makes most of these differences vanish.
 - Speed is one criterion. This does not measure what each tool can express:
-  long-lived objects, async, errors, collections, other languages.
+  cancellation, streams, richer types, other languages.

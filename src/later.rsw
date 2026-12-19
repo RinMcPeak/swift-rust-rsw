@@ -1,0 +1,38 @@
+// One .rsw file: slow work in Rust that Swift awaits without being held up.
+//
+// The Rust function is an ordinary `async fn`. To Swift it is an ordinary
+// `async` function, so two questions can be asked at once and Swift stays free
+// while both are worked on. Rust needs no async runtime of its own for this:
+// Swift's concurrency drives the Rust future, and the thread that finishes the
+// work wakes the Swift task that is waiting for it.
+
+--- swift
+
+import Dispatch
+
+func askRustTwoSlowQuestions() async {
+    let started = DispatchTime.now().uptimeNanoseconds
+    async let first = squareSlowly(12, milliseconds: 300)
+    async let second = squareSlowly(20, milliseconds: 500)
+    print("Swift asked Rust two slow questions and is free while they run.")
+
+    let answers = await [first, second]
+    let milliseconds = (DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
+    print("Rust answered \(answers) after \(milliseconds) ms, the time of the slower question alone.")
+}
+
+--- rust
+
+use futures_channel::oneshot;
+use std::thread;
+use std::time::Duration;
+
+// @interop
+pub async fn square_slowly(value: i64, milliseconds: i64) -> i64 {
+    let (answer, answered) = oneshot::channel();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(milliseconds as u64));
+        let _ = answer.send(value * value);
+    });
+    answered.await.expect("the thread answers before it ends")
+}

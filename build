@@ -69,8 +69,12 @@ in; see "Making Apple's bitcode acceptable to upstream LLVM" below.
 Only the *signatures* of marked items feed the glue. Editing a function body
 recompiles that language; editing a signature also regenerates the glue.
 
-This is a prototype: signatures are read with regular expressions, not a real
-parser. What can cross:
+The sources are read by the scanner in scanner/, a small Rust program that
+parses Rust with syn and Swift with tree-sitter and reports what is marked as
+JSON. This file turns that report into glue and runs the compilers. The scanner
+is compiled the first time it is needed, which takes a minute or so.
+
+What can cross:
 
     scalars      i32, i64, f64, bool (Int32, Int64, Double, Bool in Swift)
     shared       structs of scalars from a shared section, in any position
@@ -90,6 +94,10 @@ parser. What can cross:
                  keeps and may call at any later time
     Result<T, E> returned by Rust: the Swift function `throws`. E is a marked
                  Swift enum that conforms to Error, or a String
+    async fn     a Rust `async fn`, plain or an object's method, is an `async`
+                 function in Swift. Swift drives the Rust future, so Rust
+                 needs no runtime of its own for it. Lent parameters are
+                 copied, because the function outlives the call that starts it
 """
 
 import ctypes
@@ -118,11 +126,10 @@ SECTION_MARKER = re.compile(r"^---\s*(swift|rust|shared)\s*$")
 SLICE_SUFFIX = {"swift": ".swift", "rust": ".rs", "shared": ".shared"}
 SWIFT_BITCODE = BUILD / "merged" / "swift.o"
 SIGNATURE_FILE = GENERATED / ".signature"
-MARKER = r"//[ \t]*@interop[ \t]*\n\s*"
 
-MARKED = MARKER + r"(?:#\[[^\]]*\]\s*)*"
-OBJECT_MARKED = r"//[ \t]*@interop[ \t]+object[ \t]*\n\s*" + r"(?:#\[[^\]]*\]\s*)*"
-RECEIVERS = ("&self", "&mut self", "self", "mut self")
+# The scanner belongs to the tool, not to the project being built.
+SCANNER = Path(__file__).resolve().parent / "scanner"
+SCANNER_PROGRAM = SCANNER / "target" / "release" / "interop-scan"
 
 Enum = namedtuple("Enum", "name cases conformances")
 Method = namedtuple("Method", "name parameters returns")
@@ -131,7 +138,7 @@ Protocol = namedtuple("Protocol", "name methods")
 Parameter = namedtuple("Parameter", "name type")
 Struct = namedtuple("Struct", "module name fields")
 SharedStruct = namedtuple("SharedStruct", "name fields")
-Function = namedtuple("Function", "module name parameters returns")
+Function = namedtuple("Function", "module name parameters returns is_async")
 Object = namedtuple("Object", "module name constructors methods")
 Boundary = namedtuple("Boundary", "shared enums protocols structs objects functions rust_modules")
 
@@ -159,9 +166,6 @@ SCALARS = {
     "f64": ("double", "Double"),
     "bool": ("bool", "Bool"),
 }
-
-# Swift spellings are normalised to the Rust ones as soon as they are read.
-RUST_NAME_OF_SWIFT_TYPE = {swift: rust for rust, (_, swift) in SCALARS.items()}
 
 
 # ===========================================================================
@@ -275,189 +279,85 @@ def naming_combined_files(compiler_output):
 
 
 def read_boundary():
+    report = scan_of_the_sources()
+    stop_on(report["problems"])
     boundary = Boundary(
-        shared=[struct for file in shared_files() for struct in shared_structs_in(file)],
-        enums=[enum for file in swift_files() for enum in enums_marked_in(file)],
-        protocols=[protocol for file in swift_files() for protocol in protocols_marked_in(file)],
-        structs=[struct for file in rust_files() for struct in structs_marked_in(file)],
-        objects=[an_object for file in rust_files() for an_object in objects_marked_in(file)],
-        functions=[function for file in rust_files() for function in functions_marked_in(file)],
+        shared=[SharedStruct(found["name"], fields_of(found)) for found in report["shared"]],
+        enums=[Enum(found["name"], found["cases"], found["conformances"]) for found in report["enums"]],
+        protocols=[Protocol(found["name"], methods_of(found)) for found in report["protocols"]],
+        structs=[Struct(found["module"], found["name"], fields_of(found)) for found in report["structs"]],
+        objects=[object_of(found) for found in report["objects"]],
+        functions=[function_of(found) for found in report["functions"]],
         rust_modules=rust_modules(),
     )
     check_types_are_supported(boundary)
     return boundary
 
 
-def shared_structs_in(shared_file):
-    """
-    A shared section declares plain data once, in a syntax of its own:
+def scan_of_the_sources():
+    """Runs the scanner over every source file and returns its report."""
+    command = [
+        str(scanner_program()),
+        "--swift", *map(str, swift_files()),
+        "--rust", *map(str, rust_files()),
+        "--shared", *map(str, shared_files()),
+    ]
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise BuildError(f"the scanner stopped: {result.stderr.strip()}")
+    return json.loads(result.stdout)
 
-        struct Size {
-            width: f64
-            height: f64
-        }
 
-    Field types may be spelled the Rust way (f64) or the Swift way (Double).
-    """
-    text = strip_line_comments(shared_file.read_text())
+def scanner_program():
+    """The scanner, compiled if it is missing or older than its own source."""
+    sources = [SCANNER / "Cargo.toml", *SCANNER.glob("src/*.rs")]
+    if not sources[0].exists():
+        raise BuildError(f"the scanner's source is missing; it belongs in {SCANNER}, beside this tool.")
+    newest_source = max(source.stat().st_mtime for source in sources)
+    if not SCANNER_PROGRAM.exists() or SCANNER_PROGRAM.stat().st_mtime < newest_source:
+        announce("scan", "compiling the scanner; this happens once, and again only when the scanner changes")
+        run_tool([
+            tool_named("cargo"), "build", "--release", "--quiet",
+            "--manifest-path", str(SCANNER / "Cargo.toml"),
+        ])
+        os.utime(SCANNER_PROGRAM)
+    return SCANNER_PROGRAM
+
+
+def stop_on(problems):
+    """Every problem the scanner found is shown at once, each with the line it is on."""
+    if problems:
+        listed = [f"{relative(problem['file'])}:{problem['line']}: {problem['message']}" for problem in problems]
+        raise BuildError("\n        ".join(listed))
+
+
+def fields_of(found):
+    return [Parameter(field["name"], field["type"]) for field in found["fields"]]
+
+
+def methods_of(found):
     return [
-        SharedStruct(name, shared_fields_in(body, name, shared_file))
-        for name, body in re.findall(r"struct\s+(\w+)\s*\{([^}]*)\}", text)
-    ]
-
-
-def shared_fields_in(struct_body, struct_name, shared_file):
-    fields = [
-        Parameter(name, RUST_NAME_OF_SWIFT_TYPE.get(type_name, type_name))
-        for name, type_name in re.findall(r"(\w+)\s*:\s*(\w+)", struct_body)
-    ]
-    if not fields:
-        raise BuildError(f"{relative(shared_file)}: shared struct {struct_name} has no fields.")
-    return fields
-
-
-def strip_line_comments(text):
-    return re.sub(r"//[^\n]*", "", text)
-
-
-def enums_marked_in(swift_file):
-    pattern = MARKER + r"(?:public\s+)?enum\s+(\w+)([^{]*)\{(.*?)\n\}"
-    text = swift_file.read_text()
-    return [
-        Enum(name, cases_declared_in(body, name, swift_file), re.findall(r"\w+", conformances))
-        for name, conformances, body in re.findall(pattern, text, re.DOTALL)
-    ]
-
-
-def cases_declared_in(enum_body, enum_name, swift_file):
-    cases = []
-    for declaration in re.findall(r"^\s*case\s+(.+)$", enum_body, re.MULTILINE):
-        if "(" in declaration:
-            raise BuildError(
-                f"{relative(swift_file)}: enum {enum_name} has a case with a payload; "
-                "only payload-free enums can cross the boundary so far."
-            )
-        cases += [case.split("=")[0].strip() for case in declaration.split(",")]
-    if not cases:
-        raise BuildError(f"{relative(swift_file)}: enum {enum_name} has no cases.")
-    return cases
-
-
-def protocols_marked_in(swift_file):
-    pattern = MARKER + r"(?:public\s+)?protocol\s+(\w+)[^{]*\{(.*?)\n\}"
-    text = swift_file.read_text()
-    return [
-        Protocol(name, methods_required_by(body, name, swift_file))
-        for name, body in re.findall(pattern, text, re.DOTALL)
-    ]
-
-
-def methods_required_by(protocol_body, protocol_name, swift_file):
-    requirement = r"func\s+(\w+)\s*\(([^)]*)\)\s*(?:->\s*(\w+))?"
-    methods = [
-        Method(name, method_parameters_in(parameter_list), rust_name_of(returns or "()"))
-        for name, parameter_list, returns in re.findall(requirement, protocol_body)
-    ]
-    if not methods:
-        raise BuildError(f"{relative(swift_file)}: protocol {protocol_name} requires no methods.")
-    return methods
-
-
-def method_parameters_in(parameter_list):
-    """
-    Reads Swift parameters such as `at x: Double`, `_ x: Double` or `x: Double`.
-    The label is what a caller writes; it is None when Swift says `_`.
-    """
-    parameters = []
-    for parameter in filter(None, (p.strip() for p in parameter_list.split(","))):
-        names, type_name = (part.strip() for part in parameter.split(":", 1))
-        label, name = (names.split() * 2)[:2]
-        parameters.append(MethodParameter(None if label == "_" else label, name, rust_name_of(type_name)))
-    return parameters
-
-
-def rust_name_of(swift_type_name):
-    return RUST_NAME_OF_SWIFT_TYPE.get(swift_type_name, swift_type_name)
-
-
-def structs_marked_in(rust_file):
-    pattern = MARKED + r"pub\s+struct\s+(\w+)\s*\{(.*?)\}"
-    text = rust_file.read_text()
-    return [
-        Struct(rust_file.stem, name, fields_declared_in(body, name, rust_file))
-        for name, body in re.findall(pattern, text, re.DOTALL)
-    ]
-
-
-def fields_declared_in(struct_body, struct_name, rust_file):
-    fields = [
-        Parameter(name, type_name.strip())
-        for name, type_name in re.findall(r"pub\s+(\w+)\s*:\s*([^,\n]+)", struct_body)
-    ]
-    if not fields:
-        raise BuildError(f"{relative(rust_file)}: struct {struct_name} has no pub fields to share.")
-    return fields
-
-
-def functions_marked_in(rust_file):
-    return [function for owner, function in callables_marked_in(rust_file) if owner is None]
-
-
-def objects_marked_in(rust_file):
-    """
-    An object is a struct marked `// @interop object`. Its marked functions are
-    found in its `impl` block: one that takes `&self` is a method, one that
-    returns `Self` is a constructor.
-    """
-    text = rust_file.read_text()
-    names = re.findall(OBJECT_MARKED + r"pub\s+struct\s+(\w+)", text)
-    owned = callables_marked_in(rust_file)
-    return [
-        Object(
-            rust_file.stem,
-            name,
-            constructors=[f for owner, f in owned if owner == name and f.returns in ("Self", name)],
-            methods=[f for owner, f in owned if owner == name and f.returns not in ("Self", name)],
+        Method(
+            method["name"],
+            [MethodParameter(p["label"], p["name"], p["type"]) for p in method["parameters"]],
+            method["returns"],
         )
-        for name in names
+        for method in found["methods"]
     ]
 
 
-def callables_marked_in(rust_file):
-    """Every marked function as (owning object or None, Function)."""
-    text = rust_file.read_text()
-    object_names = set(re.findall(OBJECT_MARKED + r"pub\s+struct\s+(\w+)", text))
-    impl_blocks = [(found.start(), found.group(1)) for found in re.finditer(r"^impl\s+(\w+)\s*\{", text, re.MULTILINE)]
-    pattern = MARKED + r"pub\s+fn\s+(\w+)\s*\(([^)]*)\)\s*(?:->\s*([^{]+?))?\s*\{"
-
-    callables = []
-    for found in re.finditer(pattern, text):
-        name, parameter_list, returns = found.group(1), found.group(2), found.group(3) or "()"
-        receiver, parameters = receiver_and_parameters_in(parameter_list)
-        enclosing = [impl_name for start, impl_name in impl_blocks if start < found.start()]
-        owner = enclosing[-1] if enclosing and enclosing[-1] in object_names else None
-        belongs_to_object = owner and (receiver or returns in ("Self", owner))
-        if receiver and receiver != "&self":
-            raise BuildError(
-                f"{relative(rust_file)}: {name} takes `{receiver}`. Swift may call an object from any "
-                "thread, so its methods take `&self`; keep changing state behind a Mutex or an atomic."
-            )
-        callables.append((owner if belongs_to_object else None, Function(rust_file.stem, name, parameters, returns)))
-    return callables
+def function_of(found):
+    parameters = [Parameter(p["name"], p["type"]) for p in found["parameters"]]
+    return Function(found["module"], found["name"], parameters, found["returns"], found["is_async"])
 
 
-def receiver_and_parameters_in(parameter_list):
-    items = [" ".join(item.split()) for item in parameter_list.split(",") if item.strip()]
-    receiver = items[0] if items and items[0] in RECEIVERS else None
-    return receiver, parameters_in(",".join(items[1:] if receiver else items))
-
-
-def parameters_in(parameter_list):
-    parameters = []
-    for parameter in filter(None, (p.strip() for p in parameter_list.split(","))):
-        name, type_name = (part.strip() for part in parameter.split(":", 1))
-        parameters.append(Parameter(name, " ".join(type_name.split())))
-    return parameters
+def object_of(found):
+    return Object(
+        found["module"],
+        found["name"],
+        constructors=[function_of(constructor) for constructor in found["constructors"]],
+        methods=[function_of(method) for method in found["methods"]],
+    )
 
 
 def rust_modules():
@@ -503,10 +403,21 @@ def check_types_are_supported(boundary):
         lists = {f"Vec<{element}>" for element in elements}
         for parameter in function.parameters:
             require(parameter.type, values | protocol_references | boxed_protocols | slices | {"&str"}, place)
+            require_not_lent_to_async(function, parameter, place)
         if owner and function in owner.constructors:
             continue
         require(value_type_of(function.returns), values | struct_names | lists | {"String", "()"}, place)
         require_throwable(error_type_of(function.returns), boundary, place)
+
+
+def require_not_lent_to_async(function, parameter, place):
+    """A lent protocol value is only good until the call returns, and an async function runs on after that."""
+    if function.is_async and is_protocol_reference(parameter.type):
+        kept = f"Box<dyn {protocol_named_in(parameter.type)}>"
+        raise BuildError(
+            f"{place}: an async function outlives the call that starts it, so it cannot borrow "
+            f"`{parameter.type}`. Take `{kept}`, which Rust keeps."
+        )
 
 
 def require_throwable(error_type, boundary, place):
@@ -618,6 +529,20 @@ def value_type_of(returns):
     return fallible.group(1) if fallible else returns
 
 
+def any_async_crossing(boundary):
+    methods = [method for an_object in boundary.objects for method in an_object.methods]
+    return any(function.is_async for function in boundary.functions + methods)
+
+
+def rust_spelling_in_glue(type_name, boundary):
+    """How the glue names a type the user wrote: a Rust struct needs the path to the module it is in."""
+    if error_type_of(type_name):
+        value = rust_spelling_in_glue(value_type_of(type_name), boundary)
+        return f"Result<{value}, {error_type_of(type_name)}>"
+    declared = [struct for struct in boundary.structs if struct.name == type_name]
+    return f"crate::{declared[0].module}::{type_name}" if declared else type_name
+
+
 def is_boxed_protocol(type_name):
     """A Swift value Rust keeps, written `Box<dyn Name>` in Rust."""
     return type_name.startswith("Box<dyn ") and type_name.endswith(">")
@@ -720,7 +645,10 @@ def rust_type_at_boundary(type_name, boundary):
 # ===========================================================================
 
 def c_header_for(boundary):
-    sections = [f"/* {BANNER} */\n#include <stdbool.h>\n#include <stdint.h>", C_STRING_TYPES, C_LIST_TYPES]
+    sections = [
+        f"/* {BANNER} */\n#include <stdbool.h>\n#include <stdint.h>",
+        C_STRING_TYPES, C_LIST_TYPES, C_ASYNC_TYPES,
+    ]
     sections += [c_struct_named(struct.name, struct.fields, boundary) for struct in boundary.shared]
     sections += [c_method_table_for(protocol, boundary, kept=False) for protocol in boundary.protocols]
     sections += [c_method_table_for(protocol, boundary, kept=True) for protocol in boundary.protocols]
@@ -748,6 +676,10 @@ typedef struct {
     uintptr_t length;
     uintptr_t capacity;
 } InteropString;"""
+
+C_ASYNC_TYPES = """\
+/* What Rust calls when a poll has an answer: the future is ready, or it is worth polling again. */
+typedef void (*InteropResume)(void *waiting, bool ready);"""
 
 C_LIST_TYPES = """\
 /* A borrowed run of values, valid only for the length of the call it is passed to. */
@@ -796,13 +728,30 @@ def c_declarations_of_object(an_object, boundary):
         f"void *{object_symbol(an_object, constructor.name)}({c_parameters_of(constructor, boundary) or 'void'});"
         for constructor in an_object.constructors
     ]
-    lines += [
-        f"{c_return_of(method.returns, boundary)} {object_symbol(an_object, method.name)}"
-        f"({c_parameters_of(method, boundary, leading=['void *object'])});"
-        for method in an_object.methods
-    ]
+    for method in an_object.methods:
+        lines += c_declarations_of_callable(
+            object_symbol(an_object, method.name), method, boundary, leading=["void *object"]
+        )
     lines.append(f"void {object_symbol(an_object, 'release')}(void *object);")
     return "\n".join(lines)
+
+
+def c_declarations_of_callable(symbol, function, boundary, leading=()):
+    """
+    An ordinary function is one declaration. An async one is three: starting it
+    takes the parameters and returns the future, polling drives it, and
+    completing it hands over the result the way an ordinary call would.
+    """
+    if not function.is_async:
+        parameters = c_parameters_of(function, boundary, leading) or "void"
+        return [f"{c_return_of(function.returns, boundary)} {symbol}({parameters});"]
+    started, completed = function._replace(returns="()"), function._replace(parameters=[])
+    return [
+        f"void *{symbol}({c_parameters_of(started, boundary, leading) or 'void'});",
+        f"void {symbol}_poll(void *future, InteropResume resume, void *waiting);",
+        f"{c_return_of(function.returns, boundary)} {symbol}_complete"
+        f"({c_parameters_of(completed, boundary, leading=['void *future'])});",
+    ]
 
 
 def c_struct_named(name, fields, boundary):
@@ -811,8 +760,7 @@ def c_struct_named(name, fields, boundary):
 
 
 def c_declaration_of(function, boundary):
-    parameters = c_parameters_of(function, boundary) or "void"
-    return f"{c_return_of(function.returns, boundary)} {symbol_for(function)}({parameters});"
+    return "\n".join(c_declarations_of_callable(symbol_for(function), function, boundary))
 
 
 # ---------------------------------------------------------------------------
@@ -898,7 +846,7 @@ def rust_glue_for(boundary):
     sections = [
         f"// {BANNER}",
         "#![allow(dead_code, unused_imports, non_snake_case)]",
-        "use std::ffi::c_void;\nuse std::mem::{ManuallyDrop, MaybeUninit};",
+        "use std::ffi::c_void;\nuse std::mem::{ManuallyDrop, MaybeUninit};\nuse std::sync::Arc;",
     ]
     sections += [rust_shared_struct_for(struct) for struct in boundary.shared]
     sections += [rust_mirror_of(enum) for enum in boundary.enums]
@@ -908,6 +856,8 @@ def rust_glue_for(boundary):
     sections += [rust_shim_for(function, boundary) for function in boundary.functions]
     sections.append(RUST_STRING_SUPPORT)
     sections.append(RUST_LIST_SUPPORT)
+    if any_async_crossing(boundary):
+        sections.append(RUST_ASYNC_SUPPORT)
     sections += [rust_list_release_for(element) for element in list_elements_returned_across(boundary)]
     return "\n\n".join(sections) + "\n"
 
@@ -1092,11 +1042,67 @@ def rust_value_arriving(parameter, boundary):
 
 
 def rust_shim_for(function, boundary):
-    call = f"crate::{function.module}::{function.name}({rust_arguments_for(function, boundary)})"
+    call = lambda arguments: f"crate::{function.module}::{function.name}({arguments})"
+    return rust_functions_for_callable(symbol_for(function), function, boundary, call)
+
+
+def rust_functions_for_callable(symbol, function, boundary, call, leading=(), borrowing=(), owning=()):
+    """
+    The exported Rust for one function or method. `call` turns an argument list
+    into the Rust call. `leading` names extra parameters (an object's address),
+    and `borrowing` or `owning` are the statements that turn that address into
+    the object, for an ordinary call and for an async one.
+    """
+    if function.is_async:
+        return rust_future_functions_for(symbol, function, boundary, call, leading, owning)
     return rust_exported_function(
-        symbol_for(function), rust_parameters_of(function, boundary),
-        rust_return_of(function.returns, boundary), rust_statements_returning(call, function.returns, boundary),
+        symbol,
+        rust_parameters_of(function, boundary, leading),
+        rust_return_of(function.returns, boundary),
+        list(borrowing) + rust_statements_returning(call(rust_arguments_for(function, boundary)), function.returns, boundary),
     )
+
+
+def rust_future_functions_for(symbol, function, boundary, call, leading, owning):
+    """
+    Start, poll and complete for one async function. The future outlives the
+    call that starts it, so everything it needs is owned before it is made: a
+    lent string or slice is copied here, and an object gains another owner.
+    """
+    output = rust_spelling_in_glue(function.returns, boundary)
+    arrivals = [rust_owned_arrival_of(parameter, boundary) for parameter in function.parameters]
+    owned = [statement for statement, _ in arrivals if statement]
+    arguments = ", ".join(argument for _, argument in arrivals)
+    started, completed = function._replace(returns="()"), function._replace(parameters=[])
+    finished = f"unsafe {{ InteropFuture::<{output}>::complete(future) }}"
+    return "\n\n".join([
+        rust_exported_function(
+            symbol, rust_parameters_of(started, boundary, leading), " -> *mut c_void",
+            list(owning) + owned + [f"InteropFuture::starting(async move {{ {call(arguments)}.await }})"],
+        ),
+        rust_exported_function(
+            f"{symbol}_poll", "future: *mut c_void, resume: InteropResume, waiting: *mut c_void", "",
+            [f"unsafe {{ InteropFuture::<{output}>::poll(future, resume, waiting) }}"],
+        ),
+        rust_exported_function(
+            f"{symbol}_complete",
+            rust_parameters_of(completed, boundary, leading=["future: *mut c_void"]),
+            rust_return_of(function.returns, boundary),
+            rust_statements_returning(finished, function.returns, boundary),
+        ),
+    ])
+
+
+def rust_owned_arrival_of(parameter, boundary):
+    """For an async call: the statement that takes ownership of a parameter, and how it is then passed on."""
+    name = parameter.name
+    if parameter.type == "&str":
+        return f"let {name} = unsafe {{ {name}.as_str() }}.to_owned();", f"&{name}"
+    if is_slice(parameter.type):
+        element = element_of(parameter.type)
+        return f"let {name} = unsafe {{ {name}.as_slice::<{element}>() }}.to_vec();", f"&{name}"
+    arriving = rust_value_arriving(parameter, boundary)
+    return (None if arriving == name else f"let {name} = {arriving};"), name
 
 
 def rust_arguments_for(function, boundary):
@@ -1145,15 +1151,16 @@ def rust_exported_function(symbol, parameters, returns, statements):
 
 def rust_object_glue_for(an_object, boundary):
     """
-    A Rust object lives in a Box that Swift holds by address. A constructor
+    A Rust object lives in an Arc that Swift holds by address. A constructor
     hands the address out, each method borrows the object through it, and the
-    release function, called when the Swift class is deallocated, frees it.
+    release function, called when the Swift class is deallocated, lets go of
+    it. An async method takes a share of its own, so the object stays alive
+    for as long as its future does.
 
     Swift may use the object from any thread, so the first item refuses to
     compile unless the type is safe for that.
     """
     path = f"crate::{an_object.module}::{an_object.name}"
-    borrow = f"let object = unsafe {{ &*object.cast::<{path}>() }};"
     items = [
         f"const _: fn() = || {{\n"
         f"    fn usable_from_any_thread<Object: Send + Sync>() {{}}\n"
@@ -1164,19 +1171,19 @@ def rust_object_glue_for(an_object, boundary):
         made = f"{path}::{constructor.name}({rust_arguments_for(constructor, boundary)})"
         items.append(rust_exported_function(
             object_symbol(an_object, constructor.name), rust_parameters_of(constructor, boundary),
-            " -> *mut c_void", [f"Box::into_raw(Box::new({made})).cast()"],
+            " -> *mut c_void", [f"Arc::into_raw(Arc::new({made})) as *mut c_void"],
         ))
     for method in an_object.methods:
-        call = f"object.{method.name}({rust_arguments_for(method, boundary)})"
-        items.append(rust_exported_function(
-            object_symbol(an_object, method.name),
-            rust_parameters_of(method, boundary, leading=["object: *mut c_void"]),
-            rust_return_of(method.returns, boundary),
-            [borrow] + rust_statements_returning(call, method.returns, boundary),
+        items.append(rust_functions_for_callable(
+            object_symbol(an_object, method.name), method, boundary,
+            call=lambda arguments, method=method: f"object.{method.name}({arguments})",
+            leading=["object: *mut c_void"],
+            borrowing=[f"let object = unsafe {{ &*object.cast::<{path}>() }};"],
+            owning=[f"let object = unsafe {{ another_owner_of::<{path}>(object) }};"],
         ))
     items.append(rust_exported_function(
         object_symbol(an_object, "release"), "object: *mut c_void", "",
-        [f"drop(unsafe {{ Box::from_raw(object.cast::<{path}>()) }});"],
+        [f"drop(unsafe {{ Arc::from_raw(object.cast::<{path}>()) }});"],
     ))
     return "\n\n".join(items)
 
@@ -1188,6 +1195,119 @@ def rust_list_release_for(element_type):
         f"    drop(unsafe {{ list.into_vec::<{element_type}>() }});\n"
         "}"
     )
+
+
+RUST_ASYNC_SUPPORT = """\
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Mutex;
+use std::task::{Context, Poll, Wake, Waker};
+
+/*
+ An async Rust function reaches Swift as a future that Swift drives.
+
+ Starting one runs nothing; it hands Swift an address. Swift then polls, and
+ each poll runs the future until it finishes or has to wait. If it has to wait,
+ Rust keeps hold of Swift's suspended task and resumes it when the future asks
+ to be woken, at which point Swift polls again. Once a poll reports the future
+ ready, Swift completes it, which hands over the output and frees the future.
+
+ Cancelling the Swift task does not reach the future; it runs to its end.
+*/
+pub type InteropResume = extern "C" fn(*mut c_void, bool);
+
+pub struct InteropFuture<Output> {
+    progress: Mutex<Progress<Output>>,
+    waiting: Mutex<Waiting>,
+}
+
+enum Progress<Output> {
+    Running(Pin<Box<dyn Future<Output = Output> + Send>>),
+    Finished(Output),
+    HandedOver,
+}
+
+/* Who to tell when the future can make progress. */
+enum Waiting {
+    Nobody,
+    WokenEarly,
+    Swift(InteropResume, *mut c_void),
+}
+
+/* The pointer inside `Waiting` is Swift's suspended task, which may be resumed from any thread. */
+unsafe impl<Output: Send> Send for InteropFuture<Output> {}
+unsafe impl<Output: Send> Sync for InteropFuture<Output> {}
+
+impl<Output: Send + 'static> InteropFuture<Output> {
+    fn starting(future: impl Future<Output = Output> + Send + 'static) -> *mut c_void {
+        let started = Arc::new(Self {
+            progress: Mutex::new(Progress::Running(Box::pin(future))),
+            waiting: Mutex::new(Waiting::Nobody),
+        });
+        Arc::into_raw(started) as *mut c_void
+    }
+
+    unsafe fn poll(handle: *mut c_void, resume: InteropResume, swift: *mut c_void) {
+        let future = another_owner_of::<Self>(handle);
+        if future.runs_to_its_end() {
+            resume(swift, true);
+        } else {
+            future.waits_for_a_wake(resume, swift);
+        }
+    }
+
+    /* Runs the future until it finishes or has to wait; true once the output is in. */
+    fn runs_to_its_end(self: &Arc<Self>) -> bool {
+        let mut progress = self.progress.lock().unwrap();
+        let Progress::Running(future) = &mut *progress else { return true };
+        let waker = Waker::from(Arc::clone(self));
+        match future.as_mut().poll(&mut Context::from_waker(&waker)) {
+            Poll::Pending => false,
+            Poll::Ready(output) => {
+                *progress = Progress::Finished(output);
+                true
+            }
+        }
+    }
+
+    /* If the wake already came while the future was running, Swift is told to poll again at once. */
+    fn waits_for_a_wake(&self, resume: InteropResume, swift: *mut c_void) {
+        let mut waiting = self.waiting.lock().unwrap();
+        let woken_early = matches!(*waiting, Waiting::WokenEarly);
+        *waiting = if woken_early { Waiting::Nobody } else { Waiting::Swift(resume, swift) };
+        drop(waiting);
+        if woken_early {
+            resume(swift, false);
+        }
+    }
+
+    unsafe fn complete(handle: *mut c_void) -> Output {
+        let future = Arc::from_raw(handle as *const Self);
+        let finished = std::mem::replace(&mut *future.progress.lock().unwrap(), Progress::HandedOver);
+        match finished {
+            Progress::Finished(output) => output,
+            _ => panic!("Swift completes a future once, after a poll has reported it ready"),
+        }
+    }
+}
+
+impl<Output: Send + 'static> Wake for InteropFuture<Output> {
+    fn wake(self: Arc<Self>) {
+        let mut waiting = self.waiting.lock().unwrap();
+        let waited = std::mem::replace(&mut *waiting, Waiting::WokenEarly);
+        if let Waiting::Swift(resume, swift) = waited {
+            *waiting = Waiting::Nobody;
+            drop(waiting);
+            resume(swift, false);
+        }
+    }
+}
+
+/* Another owner of something Swift holds, so that a future can outlive the call that started it. */
+unsafe fn another_owner_of<Shared>(held: *mut c_void) -> Arc<Shared> {
+    Arc::increment_strong_count(held.cast::<Shared>());
+    Arc::from_raw(held.cast::<Shared>())
+}"""
 
 
 RUST_LIST_SUPPORT = """\
@@ -1291,12 +1411,32 @@ pub extern "C" fn interop_release_string(string: InteropString) {
 
 def swift_glue_for(boundary):
     sections = [f"// {BANNER}", SWIFT_STRING_SUPPORT, SWIFT_LIST_SUPPORT, SWIFT_ERROR_SUPPORT]
+    if any_async_crossing(boundary):
+        sections.append(SWIFT_ASYNC_SUPPORT)
     sections += [swift_conversions_for(enum) for enum in boundary.enums]
     sections += [swift_handle_for(protocol, boundary) for protocol in boundary.protocols]
     sections += [swift_mirror_of(struct, boundary) for struct in boundary.structs]
     sections += [swift_class_for(an_object, boundary) for an_object in boundary.objects]
     sections += [swift_wrapper_for(function, boundary) for function in boundary.functions]
     return "\n\n".join(sections) + "\n"
+
+
+SWIFT_ASYNC_SUPPORT = """\
+/*
+ An async Rust function is a future that Swift drives. Each poll suspends the
+ Swift task and hands Rust its continuation, which is one pointer wide and
+ crosses as that pointer. Rust resumes it, from whichever thread it likes,
+ with the news that the future is ready or that it is worth polling again.
+*/
+private func interopResume(_ waiting: UnsafeMutableRawPointer?, _ ready: Bool) {
+    unsafeBitCast(waiting, to: UnsafeContinuation<Bool, Never>.self).resume(returning: ready)
+}
+
+private func interopReady(_ poll: (UnsafeMutableRawPointer) -> Void) async -> Bool {
+    return await withUnsafeContinuation { (continuation: UnsafeContinuation<Bool, Never>) in
+        poll(unsafeBitCast(continuation, to: UnsafeMutableRawPointer.self))
+    }
+}"""
 
 
 SWIFT_ERROR_SUPPORT = """\
@@ -1506,11 +1646,12 @@ def swift_parameters_of(function, boundary):
 
 
 def swift_effects_and_result_of(function, boundary):
-    """What follows a Swift function's parameter list: `throws` if it can fail, then its result type."""
+    """What follows a Swift function's parameter list: `async`, `throws` if it can fail, then its result type."""
+    waits = " async" if function.is_async else ""
     throws = " throws" if error_type_of(function.returns) else ""
     value_type = value_type_of(function.returns)
     result = "" if value_type == "()" else f" -> {swift_type(value_type, boundary)}"
-    return throws + result
+    return waits + throws + result
 
 
 def swift_carrier_type(type_name, boundary):
@@ -1541,6 +1682,8 @@ def swift_statements_calling(symbol, leading_arguments, function, boundary, dept
     else, as a constructor does.
     """
     indent = "    " * depth
+    if function.is_async:
+        return swift_statements_awaiting(symbol, leading_arguments, function, boundary, depth)
     if error_type_of(function.returns):
         return swift_statements_calling_fallible(symbol, leading_arguments, function, boundary, depth)
     result_by_address = is_shared(function.returns, boundary)
@@ -1564,6 +1707,30 @@ def swift_statements_calling(symbol, leading_arguments, function, boundary, dept
     else:
         lines.append(f"return {scoped}")
     return "".join(f"{indent}{line}\n" for line in lines)
+
+
+def swift_statements_awaiting(symbol, leading_arguments, function, boundary, depth):
+    """
+    The body of an async Swift function: start the Rust future, poll until it
+    is ready, then complete it exactly as an ordinary call would return.
+    """
+    indent = "    " * depth
+    arguments = list(leading_arguments) + [swift_value_leaving(p, boundary) for p in function.parameters]
+    start = swift_lending_scopes_around(f"{symbol}({', '.join(arguments)})", function.parameters, boundary, depth)
+    lines = [
+        f"var {lower_camel(p.name)} = {lower_camel(p.name)}"
+        for p in function.parameters if p.type == "&str"
+    ]
+    lines += [
+        f"let interopFuture = {start}",
+        "var interopFinished = false",
+        "while !interopFinished {",
+        f"    interopFinished = await interopReady {{ {symbol}_poll(interopFuture, interopResume, $0) }}",
+        "}",
+    ]
+    completed = function._replace(parameters=[], is_async=False)
+    finishing = swift_statements_calling(f"{symbol}_complete", ["interopFuture"], completed, boundary, depth)
+    return "".join(f"{indent}{line}\n" for line in lines) + finishing
 
 
 def swift_statements_calling_fallible(symbol, leading_arguments, function, boundary, depth):
@@ -1622,8 +1789,8 @@ def swift_class_for(an_object, boundary):
     members += [swift_constructor_for(c, an_object, boundary) for c in an_object.constructors]
     members += [swift_method_for(m, an_object, boundary) for m in an_object.methods]
     return (
-        f"/// Owns a Rust `{an_object.module}::{an_object.name}`.\n"
-        f"final class {an_object.name} {{\n" + "\n".join(members) + "}"
+        f"/// Owns a Rust `{an_object.module}::{an_object.name}`, which Rust has checked is usable from any thread.\n"
+        f"final class {an_object.name}: @unchecked Sendable {{\n" + "\n".join(members) + "}"
     )
 
 

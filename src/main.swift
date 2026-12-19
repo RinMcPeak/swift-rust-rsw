@@ -26,3 +26,5 @@ let lowest = lowestPoint(Landscape(), from: -2, to: 2, starts: 8)
 print("Lowest point, Swift's gradient and Rust's threads: \(describe(lowest))")
 
 askEveryWorkspaceQuestion()
+
+await askRustTwoSlowQuestions()

@@ -2,8 +2,11 @@
 // rsw and boltffi folders. UniFFI has no closure parameters, so the callback is
 // a trait that Swift implements.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 uniffi::setup_scaffolding!();
 
@@ -99,4 +102,33 @@ pub fn checked_divide(a: i32, b: i32) -> Result<i32, MathError> {
         return Err(MathError::DivideByZero);
     }
     Ok(a / b)
+}
+
+/* Not ready the first time it is polled: it asks to be woken, and is ready the second time. */
+struct WokenOnce {
+    woken: bool,
+}
+
+impl Future for WokenOnce {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+        if self.woken {
+            return Poll::Ready(());
+        }
+        self.woken = true;
+        context.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+#[uniffi::export]
+pub async fn add_later(a: i32, b: i32) -> i32 {
+    a.wrapping_add(b)
+}
+
+#[uniffi::export]
+pub async fn add_once_woken(a: i32, b: i32) -> i32 {
+    WokenOnce { woken: false }.await;
+    a.wrapping_add(b)
 }

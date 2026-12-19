@@ -11,4 +11,5 @@ path = "generated/lib.rs"
 crate-type = ["staticlib"]
 
 [dependencies]
+futures-channel = "0.3"
 petgraph = "0.8"

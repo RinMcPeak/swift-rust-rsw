@@ -1,0 +1,16 @@
+# The part of the build tool that reads your source files. It finds everything
+# marked `// @interop` with real parsers (syn for Rust, tree-sitter for Swift)
+# and describes it as JSON for ./build, which writes the glue from that.
+[package]
+name = "interop-scan"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+syn = { version = "2", features = ["full", "visit"] }
+tree-sitter = "0.27"
+tree-sitter-swift = "0.7"

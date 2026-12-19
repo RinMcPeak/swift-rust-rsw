@@ -41,6 +41,8 @@ BENCHMARKS = [
     ("stored_callback", "Rust calling a callback it kept"),
     ("may_fail_ok", "a call that can fail, succeeding"),
     ("may_fail_error", "a call that can fail, failing"),
+    ("async_ready", "an awaited call, ready at once"),
+    ("async_woken", "an awaited call, woken once"),
 ]
 
 
