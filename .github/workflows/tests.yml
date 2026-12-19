@@ -1,0 +1,33 @@
+# Runs tests/run on every push and pull request.
+#
+# The Linux job has no Swift, so it checks everything up to the Rust half of
+# the glue. The macOS job has Xcode's Swift and also builds and runs every
+# fixture and example. It leaves out the --merged builds: those need the LLVM
+# inside rustc to be at least as new as the one inside swiftc, and nothing
+# keeps the runner's two toolchains paired that way.
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  without-swift:
+    name: Linux, without Swift
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the tree-sitter CLI
+        run: npm install --global tree-sitter-cli
+      - name: Run the tests
+        run: tests/run
+
+  with-swift:
+    name: macOS, with Swift
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the tree-sitter CLI
+        run: npm install --global tree-sitter-cli
+      - name: Run the tests
+        run: tests/run --plain-only
