@@ -39,6 +39,8 @@ BENCHMARKS = [
     ("list_out_10k", "10,000 structs out, per struct"),
     ("object_method", "a method on a long-lived object"),
     ("stored_callback", "Rust calling a callback it kept"),
+    ("may_fail_ok", "a call that can fail, succeeding"),
+    ("may_fail_error", "a call that can fail, failing"),
 ]
 
 

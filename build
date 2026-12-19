@@ -88,6 +88,8 @@ parser. What can cross:
                  class for as long as it likes and calls its marked methods
     Box<dyn P>   as a Rust parameter: a Swift value behind protocol P that Rust
                  keeps and may call at any later time
+    Result<T, E> returned by Rust: the Swift function `throws`. E is a marked
+                 Swift enum that conforms to Error, or a String
 """
 
 import ctypes
@@ -122,7 +124,7 @@ MARKED = MARKER + r"(?:#\[[^\]]*\]\s*)*"
 OBJECT_MARKED = r"//[ \t]*@interop[ \t]+object[ \t]*\n\s*" + r"(?:#\[[^\]]*\]\s*)*"
 RECEIVERS = ("&self", "&mut self", "self", "mut self")
 
-Enum = namedtuple("Enum", "name cases")
+Enum = namedtuple("Enum", "name cases conformances")
 Method = namedtuple("Method", "name parameters returns")
 MethodParameter = namedtuple("MethodParameter", "label name type")
 Protocol = namedtuple("Protocol", "name methods")
@@ -319,11 +321,11 @@ def strip_line_comments(text):
 
 
 def enums_marked_in(swift_file):
-    pattern = MARKER + r"(?:public\s+)?enum\s+(\w+)[^{]*\{(.*?)\n\}"
+    pattern = MARKER + r"(?:public\s+)?enum\s+(\w+)([^{]*)\{(.*?)\n\}"
     text = swift_file.read_text()
     return [
-        Enum(name, cases_declared_in(body, name, swift_file))
-        for name, body in re.findall(pattern, text, re.DOTALL)
+        Enum(name, cases_declared_in(body, name, swift_file), re.findall(r"\w+", conformances))
+        for name, conformances, body in re.findall(pattern, text, re.DOTALL)
     ]
 
 
@@ -503,7 +505,22 @@ def check_types_are_supported(boundary):
             require(parameter.type, values | protocol_references | boxed_protocols | slices | {"&str"}, place)
         if owner and function in owner.constructors:
             continue
-        require(function.returns, values | struct_names | lists | {"String", "()"}, place)
+        require(value_type_of(function.returns), values | struct_names | lists | {"String", "()"}, place)
+        require_throwable(error_type_of(function.returns), boundary, place)
+
+
+def require_throwable(error_type, boundary, place):
+    """An error crosses as a String, or as a marked Swift enum that Swift is able to throw."""
+    if error_type in (None, "String"):
+        return
+    declared = [enum for enum in boundary.enums if enum.name == error_type]
+    if not declared:
+        raise BuildError(
+            f"{place}: the error type `{error_type}` is not a marked Swift enum. "
+            "Declare it in Swift with `// @interop`, or use String."
+        )
+    if "Error" not in declared[0].conformances:
+        raise BuildError(f"{place}: Swift can only throw `{error_type}` if the enum is declared `: Error`.")
 
 
 def require(type_name, accepted, place):
@@ -586,6 +603,21 @@ def is_protocol_reference(type_name):
     return type_name.startswith("&dyn ")
 
 
+FALLIBLE = re.compile(r"^Result<\s*(.+?)\s*,\s*(\w+)\s*>$")
+
+
+def error_type_of(returns):
+    """The E of a `Result<T, E>` return type, or None when the function cannot fail."""
+    fallible = FALLIBLE.match(returns)
+    return fallible.group(2) if fallible else None
+
+
+def value_type_of(returns):
+    """What a function hands back when it succeeds: the T of `Result<T, E>`, or the type itself."""
+    fallible = FALLIBLE.match(returns)
+    return fallible.group(1) if fallible else returns
+
+
 def is_boxed_protocol(type_name):
     """A Swift value Rust keeps, written `Box<dyn Name>` in Rust."""
     return type_name.startswith("Box<dyn ") and type_name.endswith(">")
@@ -619,8 +651,9 @@ def list_release_symbol(element_type):
 
 
 def list_elements_returned_across(boundary):
-    returned = [element_of(f.returns) for f in boundary.functions if is_list(f.returns)]
-    return sorted(set(returned))
+    callables = boundary.functions + [method for an_object in boundary.objects for method in an_object.methods]
+    returned = [value_type_of(f.returns) for f in callables]
+    return sorted({element_of(type_name) for type_name in returned if is_list(type_name)})
 
 
 def protocol_named_in(type_name):
@@ -793,14 +826,29 @@ def c_declaration_of(function, boundary):
 # optimized away.
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# A function that can fail returns only whether it succeeded. Its value and its
+# error each travel through a pointer the caller supplies, so success costs no
+# allocation and the two ends agree on the signature whatever the types are.
+# ---------------------------------------------------------------------------
+
+def result_crosses_by_address(returns, boundary):
+    return is_shared(returns, boundary) or (error_type_of(returns) and value_type_of(returns) != "()")
+
+
 def c_return_of(type_name, boundary):
+    if error_type_of(type_name):
+        return "bool"
     return "void" if is_shared(type_name, boundary) else c_type(type_name, boundary)
 
 
 def c_parameters_of(callable_item, boundary, leading=()):
     listed = list(leading)
-    if is_shared(callable_item.returns, boundary):
-        listed.append(f"{callable_item.returns} *interop_result")
+    returns = callable_item.returns
+    if result_crosses_by_address(returns, boundary):
+        listed.append(f"{c_type(value_type_of(returns), boundary)} *interop_result")
+    if error_type_of(returns):
+        listed.append(f"{c_type(error_type_of(returns), boundary)} *interop_error")
     for parameter in callable_item.parameters:
         name = snake_case(parameter.name)
         if is_shared(parameter.type, boundary):
@@ -811,6 +859,8 @@ def c_parameters_of(callable_item, boundary, leading=()):
 
 
 def rust_return_of(type_name, boundary):
+    if error_type_of(type_name):
+        return " -> bool"
     if is_shared(type_name, boundary):
         return ""
     return rust_arrow(rust_type_at_boundary(type_name, boundary))
@@ -818,8 +868,11 @@ def rust_return_of(type_name, boundary):
 
 def rust_parameters_of(callable_item, boundary, leading=()):
     listed = list(leading)
-    if is_shared(callable_item.returns, boundary):
-        listed.append(f"interop_result: *mut {callable_item.returns}")
+    returns = callable_item.returns
+    if result_crosses_by_address(returns, boundary):
+        listed.append(f"interop_result: *mut {rust_type_at_boundary(value_type_of(returns), boundary)}")
+    if error_type_of(returns):
+        listed.append(f"interop_error: *mut {rust_type_at_boundary(error_type_of(returns), boundary)}")
     for parameter in callable_item.parameters:
         name = snake_case(parameter.name)
         if is_shared(parameter.type, boundary):
@@ -1051,11 +1104,38 @@ def rust_arguments_for(function, boundary):
 
 
 def rust_statements_returning(call, returns, boundary):
+    if error_type_of(returns):
+        return [rust_match_on_outcome_of(call, returns, boundary)]
     if returns == "()":
         return [f"{call};"]
     if is_shared(returns, boundary):
         return [f"let result = {call};", "unsafe { interop_result.write(result) }"]
     return [rust_value_leaving(call, returns, boundary)]
+
+
+def rust_match_on_outcome_of(call, returns, boundary):
+    """Writes the value or the error through the caller's pointers and reports which it was."""
+    value_type, error_type = value_type_of(returns), error_type_of(returns)
+    if value_type == "()":
+        on_success = "Ok(()) => true,"
+    else:
+        value = rust_value_leaving("value", value_type, boundary)
+        on_success = (
+            "Ok(value) => {\n"
+            f"            unsafe {{ interop_result.write({value}) }};\n"
+            "            true\n"
+            "        }"
+        )
+    error = rust_value_leaving("error", error_type, boundary)
+    return (
+        f"match {call} {{\n"
+        f"        {on_success}\n"
+        "        Err(error) => {\n"
+        f"            unsafe {{ interop_error.write({error}) }};\n"
+        "            false\n"
+        "        }\n"
+        "    }"
+    )
 
 
 def rust_exported_function(symbol, parameters, returns, statements):
@@ -1210,13 +1290,24 @@ pub extern "C" fn interop_release_string(string: InteropString) {
 # ===========================================================================
 
 def swift_glue_for(boundary):
-    sections = [f"// {BANNER}", SWIFT_STRING_SUPPORT, SWIFT_LIST_SUPPORT]
+    sections = [f"// {BANNER}", SWIFT_STRING_SUPPORT, SWIFT_LIST_SUPPORT, SWIFT_ERROR_SUPPORT]
     sections += [swift_conversions_for(enum) for enum in boundary.enums]
     sections += [swift_handle_for(protocol, boundary) for protocol in boundary.protocols]
     sections += [swift_mirror_of(struct, boundary) for struct in boundary.structs]
     sections += [swift_class_for(an_object, boundary) for an_object in boundary.objects]
     sections += [swift_wrapper_for(function, boundary) for function in boundary.functions]
     return "\n\n".join(sections) + "\n"
+
+
+SWIFT_ERROR_SUPPORT = """\
+/// What a Rust function threw, when its error type is a String.
+struct RustError: Error, CustomStringConvertible {
+    let message: String
+
+    var description: String {
+        return message
+    }
+}"""
 
 
 SWIFT_LIST_SUPPORT = """\
@@ -1414,8 +1505,25 @@ def swift_parameters_of(function, boundary):
     )
 
 
+def swift_effects_and_result_of(function, boundary):
+    """What follows a Swift function's parameter list: `throws` if it can fail, then its result type."""
+    throws = " throws" if error_type_of(function.returns) else ""
+    value_type = value_type_of(function.returns)
+    result = "" if value_type == "()" else f" -> {swift_type(value_type, boundary)}"
+    return throws + result
+
+
+def swift_carrier_type(type_name, boundary):
+    """The Swift spelling of what physically crosses for a type; every one can be made empty with `()`."""
+    if is_enum(type_name, boundary):
+        return "Int32"
+    if type_name in SCALARS:
+        return SCALARS[type_name][1]
+    return c_type(type_name, boundary)
+
+
 def swift_wrapper_for(function, boundary):
-    returns = "" if function.returns == "()" else f" -> {swift_type(function.returns, boundary)}"
+    returns = swift_effects_and_result_of(function, boundary)
     body = swift_statements_calling(symbol_for(function), [], function, boundary, depth=1)
     return (
         f"/// Implemented in Rust: `{function.module}::{function.name}`.\n"
@@ -1433,6 +1541,8 @@ def swift_statements_calling(symbol, leading_arguments, function, boundary, dept
     else, as a constructor does.
     """
     indent = "    " * depth
+    if error_type_of(function.returns):
+        return swift_statements_calling_fallible(symbol, leading_arguments, function, boundary, depth)
     result_by_address = is_shared(function.returns, boundary)
     arguments = list(leading_arguments) + (["&interopResult"] if result_by_address else [])
     arguments += [swift_value_leaving(p, boundary) for p in function.parameters]
@@ -1453,6 +1563,44 @@ def swift_statements_calling(symbol, leading_arguments, function, boundary, dept
         lines.append(scoped)
     else:
         lines.append(f"return {scoped}")
+    return "".join(f"{indent}{line}\n" for line in lines)
+
+
+def swift_statements_calling_fallible(symbol, leading_arguments, function, boundary, depth):
+    """
+    The body of a Swift function whose Rust side returns a Result. Rust reports
+    success or failure; the value or the error is waiting in the variable whose
+    address it was given.
+    """
+    indent = "    " * depth
+    value_type, error_type = value_type_of(function.returns), error_type_of(function.returns)
+    has_value = value_type != "()"
+
+    arguments = list(leading_arguments) + (["&interopResult"] if has_value else []) + ["&interopError"]
+    arguments += [swift_value_leaving(p, boundary) for p in function.parameters]
+    call = f"{symbol}({', '.join(arguments)})"
+    scoped = swift_lending_scopes_around(call, function.parameters, boundary, depth)
+
+    if error_type == "String":
+        thrown = "RustError(message: swiftString(taking: interopError))"
+    else:
+        thrown = f"{error_type}(interopRaw: interopError)"
+
+    lines = [
+        f"var {lower_camel(p.name)} = {lower_camel(p.name)}"
+        for p in function.parameters if p.type == "&str"
+    ]
+    if has_value:
+        lines.append(f"var interopResult = {swift_carrier_type(value_type, boundary)}()")
+    lines += [
+        f"var interopError = {swift_carrier_type(error_type, boundary)}()",
+        f"let succeeded = {scoped}",
+        "guard succeeded else {",
+        f"    throw {thrown}",
+        "}",
+    ]
+    if has_value:
+        lines.append(f"return {swift_value_arriving('interopResult', value_type, boundary)}")
     return "".join(f"{indent}{line}\n" for line in lines)
 
 
@@ -1493,7 +1641,7 @@ def swift_constructor_for(constructor, an_object, boundary):
 
 
 def swift_method_for(method, an_object, boundary):
-    returns = "" if method.returns == "()" else f" -> {swift_type(method.returns, boundary)}"
+    returns = swift_effects_and_result_of(method, boundary)
     symbol = object_symbol(an_object, method.name)
     body = swift_statements_calling(symbol, ["rustObject"], method, boundary, depth=2)
     return f"    func {lower_camel(method.name)}({swift_parameters_of(method, boundary)}){returns} {{\n{body}    }}\n"

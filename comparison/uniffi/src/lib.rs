@@ -79,3 +79,24 @@ impl Counter {
         (0..times).for_each(|index| self.listener.changed(index));
     }
 }
+
+#[derive(Debug, uniffi::Error)]
+pub enum MathError {
+    DivideByZero,
+}
+
+impl std::fmt::Display for MathError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "division by zero")
+    }
+}
+
+impl std::error::Error for MathError {}
+
+#[uniffi::export]
+pub fn checked_divide(a: i32, b: i32) -> Result<i32, MathError> {
+    if b == 0 {
+        return Err(MathError::DivideByZero);
+    }
+    Ok(a / b)
+}

@@ -33,6 +33,7 @@ take seconds.
     1,000 and 10,000 structs out         make_points(count); cost per struct
     a method on a long-lived object      counter.add(1) on a Rust object Swift holds
     Rust calling a callback it kept      the object calls the listener it was built with; cost per callback
+    a call that can fail                 checked_divide(a, b), once succeeding and once failing
 
 Each folder is a complete small project. The Rust function bodies are the same
 in all three, and `Harness.swift` times them all identically. Only the bridge

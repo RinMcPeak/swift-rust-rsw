@@ -16,6 +16,11 @@ protocol Sampler {
 }
 
 // @interop
+enum MathError: Error {
+    case divideByZero
+}
+
+// @interop
 protocol Listener {
     func changed(_ value: Int32)
 }
@@ -36,7 +41,7 @@ struct Ramp: Sampler {
 
 --- rust
 
-use crate::{Listener, Point, Sampler};
+use crate::{Listener, MathError, Point, Sampler};
 use std::sync::atomic::{AtomicI64, Ordering};
 
 // @interop object
@@ -95,4 +100,12 @@ pub fn total_length(points: &[Point]) -> f64 {
 // @interop
 pub fn make_points(count: i32) -> Vec<Point> {
     (0..count).map(|index| Point { x: index as f64, y: 1.0 }).collect()
+}
+
+// @interop
+pub fn checked_divide(a: i32, b: i32) -> Result<i32, MathError> {
+    if b == 0 {
+        return Err(MathError::DivideByZero);
+    }
+    Ok(a / b)
 }

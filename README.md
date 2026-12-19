@@ -84,6 +84,8 @@ top-level Swift statements belong in `main.swift` or `main.rsw`.
                                                              call per method, nothing copied
     Box<dyn Protocol>  on a Rust // @interop function        the Swift value is boxed once and
                        or constructor                        kept until Rust drops it
+    Result<T, E>       returned by Rust                      the Swift function throws; nothing
+                                                             is allocated when it succeeds
     Rust pub fn        // @interop                           callable from Swift
 
 Shared structs are handed over by address rather than by value. swiftc and
@@ -133,6 +135,24 @@ that is only needed during the call.
 Methods take `&self`, never `&mut self`, because Swift may call an object from
 any thread; state that changes sits behind a `Mutex` or an atomic. The build
 fails if the object's type is not `Send + Sync`.
+
+## Functions that can fail
+
+A Rust function that returns `Result<T, E>` becomes a Swift function that
+`throws`. The error type is a marked Swift enum that conforms to `Error`, or a
+`String`, which Swift receives as a `RustError` carrying the message.
+
+    --- swift
+    // @interop
+    enum MathError: Error {
+        case divideByZero
+    }
+
+    --- rust
+    // @interop
+    pub fn checked_divide(a: i32, b: i32) -> Result<i32, MathError> { ... }
+
+Swift then writes `try checkedDivide(21, b: 7)`.
 
 ## How a call crosses
 

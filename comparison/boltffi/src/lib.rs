@@ -1,7 +1,7 @@
 // The benchmark workload, as bridged by BoltFFI. The function bodies match the
 // rsw and uniffi folders.
 
-use boltffi::{data, export};
+use boltffi::{data, error, export};
 use std::sync::atomic::{AtomicI64, Ordering};
 
 boltffi::scaffolding!();
@@ -72,4 +72,17 @@ impl Counter {
     pub fn notify(&self, times: i32) {
         (0..times).for_each(|index| self.listener.changed(index));
     }
+}
+
+#[error]
+pub enum MathError {
+    DivideByZero,
+}
+
+#[export]
+pub fn checked_divide(a: i32, b: i32) -> Result<i32, MathError> {
+    if b == 0 {
+        return Err(MathError::DivideByZero);
+    }
+    Ok(a / b)
 }

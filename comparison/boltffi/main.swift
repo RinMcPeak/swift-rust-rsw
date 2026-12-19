@@ -59,3 +59,15 @@ measure("stored_callback", calls: 2_000, unitsPerCall: 1_000) { _ in
     counter.notify(times: 1_000)
     return tally.total
 }
+
+measure("may_fail_ok", calls: 20_000_000) { index in
+    (try? Int(checkedDivide(a: Int32(truncatingIfNeeded: index), b: 7))) ?? -1
+}
+
+measure("may_fail_error", calls: 5_000_000) { index in
+    do {
+        return Int(try checkedDivide(a: Int32(truncatingIfNeeded: index), b: 0))
+    } catch {
+        return 1
+    }
+}
