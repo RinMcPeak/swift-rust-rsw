@@ -1,0 +1,126 @@
+==================
+Two languages
+==================
+
+// Weather: an enum owned by Swift.
+
+--- swift
+
+enum Weather { case sunny, rainy }
+
+--- rust
+
+pub fn celsius() -> i32 { 24 }
+
+---
+
+(source_file
+  (comment)
+  (swift_section
+    (swift_marker)
+    (swift_code))
+  (rust_section
+    (rust_marker)
+    (rust_code)))
+
+==================
+A shared section
+==================
+
+--- shared
+
+struct Size {
+    width: f64   // in metres
+    height: Double
+}
+
+struct Pair { left: i32, right: i32 }
+
+---
+
+(source_file
+  (shared_section
+    (shared_marker)
+    (shared_struct
+      name: (type_identifier)
+      (shared_field
+        name: (field_identifier)
+        type: (type_identifier))
+      (comment)
+      (shared_field
+        name: (field_identifier)
+        type: (type_identifier)))
+    (shared_struct
+      name: (type_identifier)
+      (shared_field
+        name: (field_identifier)
+        type: (type_identifier))
+      (shared_field
+        name: (field_identifier)
+        type: (type_identifier)))))
+
+==================
+Only a whole line is a marker
+==================
+
+--- rust
+// --- swift in a comment is code
+let text = "
+    --- swift
+";
+--- swiftly is code as well
+let three = - - - 3;
+
+---
+
+(source_file
+  (rust_section
+    (rust_marker)
+    (rust_code)))
+
+==================
+Markers without a space, with trailing spaces, and with nothing between them
+==================
+
+---swift
+--- rust   
+--- shared
+--- swift
+print("the last section")
+
+---
+
+(source_file
+  (swift_section
+    (swift_marker))
+  (rust_section
+    (rust_marker))
+  (shared_section
+    (shared_marker))
+  (swift_section
+    (swift_marker)
+    (swift_code)))
+
+==================
+Sections may alternate
+==================
+
+--- swift
+let first = 1
+--- rust
+const SECOND: i32 = 2;
+--- swift
+let third = 3
+
+---
+
+(source_file
+  (swift_section
+    (swift_marker)
+    (swift_code))
+  (rust_section
+    (rust_marker)
+    (rust_code))
+  (swift_section
+    (swift_marker)
+    (swift_code)))

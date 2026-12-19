@@ -1,0 +1,18 @@
+{
+  "grammars": [
+    {
+      "name": "rsw",
+      "scope": "source.rsw",
+      "file-types": ["rsw"],
+      "highlights": "queries/highlights.scm",
+      "injections": "queries/injections.scm"
+    }
+  ],
+  "metadata": {
+    "version": "0.1.0",
+    "description": "Swift and Rust side by side in one .rsw file",
+    "links": {
+      "repository": "https://github.com/RinMcPeak/swift-rust-rsw"
+    }
+  }
+}
