@@ -1,6 +1,6 @@
 # Bridge comparison
 
-Times the same five calls through four ways of joining Swift and Rust:
+Times the same calls through four ways of joining Swift and Rust:
 
     ./compare
 
@@ -29,6 +29,8 @@ take seconds.
     a string in, a number out            text_length(text), 42 characters
     a string in, a new string out        greet(name)
     Rust calling back into Swift         sum_of calls Swift 1,000 times; cost per callback
+    1,000 and 10,000 structs in          total_length(points); cost per struct
+    1,000 and 10,000 structs out         make_points(count); cost per struct
 
 Each folder is a complete small project. The Rust function bodies are the same
 in all three, and `Harness.swift` times them all identically. Only the bridge

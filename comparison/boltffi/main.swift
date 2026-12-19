@@ -20,3 +20,22 @@ measure("text_in_out", calls: 2_000_000) { _ in
 measure("callback", calls: 2_000, unitsPerCall: 1_000) { _ in
     Int(sumOf(count: 1_000) { index in Double(index) * 0.5 })
 }
+
+let thousandPoints = (0..<1_000).map { Point(x: Double($0), y: 1) }
+let tenThousandPoints = (0..<10_000).map { Point(x: Double($0), y: 1) }
+
+measure("list_in_1k", calls: 20_000, unitsPerCall: 1_000) { _ in
+    Int(totalLength(points: thousandPoints))
+}
+
+measure("list_in_10k", calls: 2_000, unitsPerCall: 10_000) { _ in
+    Int(totalLength(points: tenThousandPoints))
+}
+
+measure("list_out_1k", calls: 20_000, unitsPerCall: 1_000) { _ in
+    makePoints(count: 1_000).count
+}
+
+measure("list_out_10k", calls: 2_000, unitsPerCall: 10_000) { _ in
+    makePoints(count: 10_000).count
+}

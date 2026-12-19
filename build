@@ -76,6 +76,9 @@ parser. What can cross:
     shared       structs of scalars from a shared section, in any position
     String       returned by Rust, or as a Rust struct field: one copy
     &str         as a Rust parameter: Swift's own bytes are lent, no copy
+    &[T]         as a Rust parameter: a Swift array's storage is lent, no copy
+    Vec<T>       returned by Rust: copied once into a Swift array
+                 (T is a scalar or a shared struct)
     enums        payload-free, declared in Swift
     protocols    declared in Swift, taken by Rust functions as `&dyn Name`;
                  the value is lent, not boxed, and Rust may call its methods
@@ -437,9 +440,12 @@ def check_types_are_supported(boundary):
             require(field.type, values | {"String"}, f"{struct.module}.rs, struct {struct.name}")
     for function in boundary.functions:
         place = f"{function.module}.rs, fn {function.name}"
+        elements = set(SCALARS) | shared_names
+        slices = {f"&[{element}]" for element in elements}
+        lists = {f"Vec<{element}>" for element in elements}
         for parameter in function.parameters:
-            require(parameter.type, values | protocol_references | {"&str"}, place)
-        require(function.returns, values | struct_names | {"String", "()"}, place)
+            require(parameter.type, values | protocol_references | slices | {"&str"}, place)
+        require(function.returns, values | struct_names | lists | {"String", "()"}, place)
 
 
 def require(type_name, accepted, place):
@@ -522,6 +528,30 @@ def is_protocol_reference(type_name):
     return type_name.startswith("&dyn ")
 
 
+def is_slice(type_name):
+    """A borrowed run of values, written `&[T]` in Rust."""
+    return type_name.startswith("&[") and type_name.endswith("]")
+
+
+def is_list(type_name):
+    """An owned list, written `Vec<T>` in Rust."""
+    return type_name.startswith("Vec<") and type_name.endswith(">")
+
+
+def element_of(type_name):
+    return type_name[2:-1].strip() if is_slice(type_name) else type_name[4:-1].strip()
+
+
+def list_release_symbol(element_type):
+    """Rust frees a list with the layout of its element, so each element type has its own release."""
+    return f"interop_release_list_of_{element_type}"
+
+
+def list_elements_returned_across(boundary):
+    returned = [element_of(f.returns) for f in boundary.functions if is_list(f.returns)]
+    return sorted(set(returned))
+
+
 def protocol_named_in(type_name):
     return type_name[len("&dyn "):]
 
@@ -533,6 +563,10 @@ def c_type(type_name, boundary):
         return "InteropString"
     if type_name == "&str":
         return "InteropText"
+    if is_slice(type_name):
+        return "InteropSlice"
+    if is_list(type_name):
+        return "InteropList"
     if is_enum(type_name, boundary):
         return "int32_t"
     if is_shared(type_name, boundary):
@@ -549,6 +583,8 @@ def swift_type(type_name, boundary):
         return f"any {protocol_named_in(type_name)}"
     if type_name == "&str":
         return "String"
+    if is_slice(type_name) or is_list(type_name):
+        return f"[{swift_type(element_of(type_name), boundary)}]"
     if type_name in SCALARS:
         return SCALARS[type_name][1]
     return type_name
@@ -558,7 +594,14 @@ def rust_type_at_boundary(type_name, boundary):
     """The Rust spelling of what physically crosses the C ABI for a type."""
     if is_enum(type_name, boundary):
         return "i32"
-    if type_name in ("String", "&str") or is_struct(type_name, boundary) or is_protocol_reference(type_name):
+    crosses_as_a_carrier = (
+        type_name in ("String", "&str")
+        or is_slice(type_name)
+        or is_list(type_name)
+        or is_struct(type_name, boundary)
+        or is_protocol_reference(type_name)
+    )
+    if crosses_as_a_carrier:
         return c_type(type_name, boundary)
     return type_name
 
@@ -568,13 +611,15 @@ def rust_type_at_boundary(type_name, boundary):
 # ===========================================================================
 
 def c_header_for(boundary):
-    sections = [f"/* {BANNER} */\n#include <stdbool.h>\n#include <stdint.h>", C_STRING_TYPES]
+    sections = [f"/* {BANNER} */\n#include <stdbool.h>\n#include <stdint.h>", C_STRING_TYPES, C_LIST_TYPES]
     sections += [c_struct_named(struct.name, struct.fields, boundary) for struct in boundary.shared]
     sections += [c_method_table_for(protocol, boundary) for protocol in boundary.protocols]
     sections += [c_struct_named(f"Interop{struct.name}", struct.fields, boundary) for struct in boundary.structs]
     sections.append("\n".join(
         [c_declaration_of(function, boundary) for function in boundary.functions]
         + C_STRING_FUNCTIONS
+        + [f"void {list_release_symbol(element)}(InteropList list);"
+           for element in list_elements_returned_across(boundary)]
     ))
     return "\n\n".join(sections) + "\n"
 
@@ -592,6 +637,20 @@ typedef struct {
     uintptr_t length;
     uintptr_t capacity;
 } InteropString;"""
+
+C_LIST_TYPES = """\
+/* A borrowed run of values, valid only for the length of the call it is passed to. */
+typedef struct {
+    const void *items;
+    uintptr_t count;
+} InteropSlice;
+
+/* A list allocated by Rust. Whoever receives one hands it back to the release function for its element type. */
+typedef struct {
+    const void *items;
+    uintptr_t count;
+    uintptr_t capacity;
+} InteropList;"""
 
 C_STRING_FUNCTIONS = [
     "InteropString interop_string_copying(InteropText text);",
@@ -686,7 +745,7 @@ def rust_crate_root_for(boundary):
 def rust_glue_for(boundary):
     sections = [
         f"// {BANNER}",
-        "#![allow(dead_code)]",
+        "#![allow(dead_code, unused_imports)]",
         "use std::ffi::c_void;\nuse std::mem::{ManuallyDrop, MaybeUninit};",
     ]
     sections += [rust_shared_struct_for(struct) for struct in boundary.shared]
@@ -695,6 +754,8 @@ def rust_glue_for(boundary):
     sections += [rust_struct_carrier_for(struct, boundary) for struct in boundary.structs]
     sections += [rust_shim_for(function, boundary) for function in boundary.functions]
     sections.append(RUST_STRING_SUPPORT)
+    sections.append(RUST_LIST_SUPPORT)
+    sections += [rust_list_release_for(element) for element in list_elements_returned_across(boundary)]
     return "\n\n".join(sections) + "\n"
 
 
@@ -828,6 +889,8 @@ def rust_value_leaving(expression, type_name, boundary):
     """Converts a Rust value into the form that crosses to Swift."""
     if type_name == "String":
         return f"InteropString::lending({expression})"
+    if is_list(type_name):
+        return f"InteropList::lending({expression})"
     if is_enum(type_name, boundary):
         return f"{expression} as i32"
     if is_struct(type_name, boundary):
@@ -845,6 +908,8 @@ def rust_value_arriving(parameter, boundary):
         return f"unsafe {{ {parameter.name}.as_str() }}"
     if is_shared(parameter.type, boundary):
         return f"unsafe {{ *{parameter.name} }}"
+    if is_slice(parameter.type):
+        return f"unsafe {{ {parameter.name}.as_slice::<{element_of(parameter.type)}>() }}"
     return parameter.name
 
 
@@ -864,6 +929,57 @@ def rust_shim_for(function, boundary):
         f"    {body}\n"
         "}"
     )
+
+
+def rust_list_release_for(element_type):
+    return (
+        "#[no_mangle]\n"
+        f'pub extern "C" fn {list_release_symbol(element_type)}(list: InteropList) {{\n'
+        f"    drop(unsafe {{ list.into_vec::<{element_type}>() }});\n"
+        "}"
+    )
+
+
+RUST_LIST_SUPPORT = """\
+/*
+ Lists cross as their raw parts, like strings.
+
+ InteropSlice borrows a Swift array's own storage for the length of a call: no
+ copy. InteropList is a Rust Vec on loan to Swift, which copies the elements
+ into an array of its own and returns the loan to be freed.
+*/
+#[repr(C)]
+pub struct InteropSlice {
+    items: *const c_void,
+    count: usize,
+}
+
+impl InteropSlice {
+    unsafe fn as_slice<'call, Element>(&self) -> &'call [Element] {
+        if self.count == 0 {
+            return &[];
+        }
+        std::slice::from_raw_parts(self.items.cast(), self.count)
+    }
+}
+
+#[repr(C)]
+pub struct InteropList {
+    items: *mut c_void,
+    count: usize,
+    capacity: usize,
+}
+
+impl InteropList {
+    fn lending<Element>(list: Vec<Element>) -> Self {
+        let mut list = ManuallyDrop::new(list);
+        Self { items: list.as_mut_ptr().cast(), count: list.len(), capacity: list.capacity() }
+    }
+
+    unsafe fn into_vec<Element>(self) -> Vec<Element> {
+        Vec::from_raw_parts(self.items.cast(), self.count, self.capacity)
+    }
+}"""
 
 
 RUST_STRING_SUPPORT = """\
@@ -924,12 +1040,33 @@ pub extern "C" fn interop_release_string(string: InteropString) {
 # ===========================================================================
 
 def swift_glue_for(boundary):
-    sections = [f"// {BANNER}", SWIFT_STRING_SUPPORT]
+    sections = [f"// {BANNER}", SWIFT_STRING_SUPPORT, SWIFT_LIST_SUPPORT]
     sections += [swift_conversions_for(enum) for enum in boundary.enums]
     sections += [swift_handle_for(protocol, boundary) for protocol in boundary.protocols]
     sections += [swift_mirror_of(struct, boundary) for struct in boundary.structs]
     sections += [swift_wrapper_for(function, boundary) for function in boundary.functions]
     return "\n\n".join(sections) + "\n"
+
+
+SWIFT_LIST_SUPPORT = """\
+/*
+ Lists cross as their raw parts, like strings.
+
+ interopSlice lends an array's own storage to Rust for the length of a call.
+ swiftArray copies a Rust list into a Swift array, then returns the original.
+*/
+private func interopSlice<Element>(_ items: UnsafeBufferPointer<Element>) -> InteropSlice {
+    return InteropSlice(items: UnsafeRawPointer(items.baseAddress), count: UInt(items.count))
+}
+
+private func swiftArray<Element>(
+    taking owned: InteropList,
+    releasingWith release: (InteropList) -> Void
+) -> [Element] {
+    defer { release(owned) }
+    let first = owned.items?.assumingMemoryBound(to: Element.self)
+    return Array(UnsafeBufferPointer(start: first, count: Int(owned.count)))
+}"""
 
 
 SWIFT_STRING_SUPPORT = """\
@@ -1051,6 +1188,9 @@ def swift_value_arriving(expression, type_name, boundary):
     """Converts what crossed from Rust into the type Swift code expects."""
     if type_name == "String":
         return f"swiftString(taking: {expression})"
+    if is_list(type_name):
+        release = list_release_symbol(element_of(type_name))
+        return f"swiftArray(taking: {expression}, releasingWith: {release})"
     if is_enum(type_name, boundary) or is_struct(type_name, boundary):
         label = "interopRaw" if is_enum(type_name, boundary) else "interop"
         return f"{type_name}({label}: {expression})"
@@ -1067,6 +1207,8 @@ def swift_value_leaving(parameter, boundary):
         return f"interopText({name}Bytes)"
     if is_shared(parameter.type, boundary):
         return f"{name}Pointer"
+    if is_slice(parameter.type):
+        return f"interopSlice({name}Items)"
     return name
 
 
@@ -1105,12 +1247,13 @@ def swift_wrapper_for(function, boundary):
 def swift_lending_scopes_around(call, parameters, boundary, depth):
     """
     Wraps the call in one closure per parameter that is lent, not copied: a
-    protocol value or shared struct lends its address, a string its UTF-8. Each
+    protocol value or shared struct lends its address, a string its UTF-8, an
+    array its storage. Each
     closure is a single expression, so the result passes straight back out.
     """
     lent = [
         p for p in parameters
-        if is_protocol_reference(p.type) or is_shared(p.type, boundary) or p.type == "&str"
+        if is_protocol_reference(p.type) or is_shared(p.type, boundary) or is_slice(p.type) or p.type == "&str"
     ]
     if not lent:
         return call
@@ -1118,6 +1261,8 @@ def swift_lending_scopes_around(call, parameters, boundary, depth):
     name = lower_camel(first.name)
     if first.type == "&str":
         opening = f"{name}.withUTF8 {{ {name}Bytes in"
+    elif is_slice(first.type):
+        opening = f"{name}.withUnsafeBufferPointer {{ {name}Items in"
     else:
         opening = f"withUnsafePointer(to: {name}) {{ {name}Pointer in"
     inner = swift_lending_scopes_around(call, rest, boundary, depth + 1)

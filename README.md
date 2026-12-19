@@ -77,6 +77,8 @@ top-level Swift statements belong in `main.swift` or `main.rsw`.
     &str parameter     on a Rust // @interop function        Swift's own bytes are lent, no copy
     String             returned by Rust or by a protocol     one copy
                        method, or a Rust struct field
+    &[T] parameter     on a Rust // @interop function        the Swift array's storage is lent, no copy
+    Vec<T>             returned by Rust                      one copy into a Swift array
     Rust pub struct    // @interop, returned to Swift        converted field by field
     Rust pub fn        // @interop                           callable from Swift
 
@@ -85,7 +87,8 @@ rustc describe a small struct argument to LLVM differently, which would stop the
 merged build from inlining the call; an address looks the same from both sides.
 
 The one copy for a String cannot be removed: a Swift String must own its storage,
-and so must a Rust one. A Rust function that only reads text should take `&str`.
+and so must a Rust one. A Rust function that only reads text should take `&str`. Lists follow the
+same rule, and hold scalars or shared structs.
 
 ## How a call crosses
 

@@ -41,3 +41,13 @@ pub fn greet(name: &str) -> String {
 pub fn sum_of(count: i32, source: Arc<dyn Sampler>) -> f64 {
     (0..count).map(|index| source.sample(index)).sum()
 }
+
+#[uniffi::export]
+pub fn total_length(points: Vec<Point>) -> f64 {
+    points.iter().map(|point| (point.x * point.x + point.y * point.y).sqrt()).sum()
+}
+
+#[uniffi::export]
+pub fn make_points(count: i32) -> Vec<Point> {
+    (0..count).map(|index| Point { x: index as f64, y: 1.0 }).collect()
+}

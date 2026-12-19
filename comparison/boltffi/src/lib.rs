@@ -36,3 +36,13 @@ pub fn greet(name: &str) -> String {
 pub fn sum_of(count: i32, source: impl Fn(i32) -> f64) -> f64 {
     (0..count).map(|index| source(index)).sum()
 }
+
+#[export]
+pub fn total_length(points: &[Point]) -> f64 {
+    points.iter().map(|point| (point.x * point.x + point.y * point.y).sqrt()).sum()
+}
+
+#[export]
+pub fn make_points(count: i32) -> Vec<Point> {
+    (0..count).map(|index| Point { x: index as f64, y: 1.0 }).collect()
+}
