@@ -6,6 +6,7 @@ One build for Swift and Rust.
     ./build run FOLDER      the same, then run the linked program
     ./build watch FOLDER    rebuild and rerun whenever a file under src/ changes
     ./build clean FOLDER    remove .build/ and generated/
+    ./build rust FOLDER     regenerate glue and compile the Rust half only
 
 FOLDER is the project to build, such as examples/weather: a folder with a
 Cargo.toml and a src/ folder. Leave it out to build the folder you are in.
@@ -118,7 +119,7 @@ import time
 from collections import namedtuple
 from pathlib import Path
 
-COMMANDS = ("build", "run", "watch", "clean")
+COMMANDS = ("build", "run", "watch", "clean", "rust")
 
 
 def folders_named_on(command_line):
@@ -2379,6 +2380,18 @@ def build(merged):
     announce("done", f"{time.time() - started:.1f}s")
 
 
+def build_the_rust_half():
+    """
+    Everything up to the point where Swift is needed: the slices, the glue for
+    both languages, and the compiled Rust. It runs on a machine with no Swift
+    toolchain, which is where the tests of the glue's Rust half run.
+    """
+    BUILD.mkdir(exist_ok=True)
+    slice_combined_files()
+    regenerate_glue_if_signatures_changed(read_boundary())
+    compile_rust(merged=False)
+
+
 def run_program(merged):
     announce("run", relative(program_path(merged)))
     subprocess.run([str(program_path(merged))])
@@ -2567,6 +2580,8 @@ def main(arguments):
             watch(merged)
         elif command == "clean":
             clean()
+        elif command == "rust":
+            build_the_rust_half()
     except BuildError as error:
         announce("error", str(error))
         return 1

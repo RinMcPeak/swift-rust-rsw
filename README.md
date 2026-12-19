@@ -12,6 +12,7 @@ built with it, and yours can live anywhere:
     ./build run FOLDER      the same, then run the program
     ./build watch FOLDER    rebuild and rerun whenever a file under src/ changes
     ./build clean FOLDER    remove .build/ and generated/
+    ./build rust FOLDER     regenerate glue and compile the Rust half only
 
 `FOLDER` is the project: a folder with a `Cargo.toml` and a `src/` folder. Leave
 it out to build the folder you are in. Add `--merged` to build, run or watch
