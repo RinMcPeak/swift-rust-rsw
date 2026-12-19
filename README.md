@@ -1,4 +1,4 @@
-# swift-rust-interop
+# swift-rust-rsw
 
 A test of building Swift and Rust as if they were one language: write both in
 one `.rsw` file under `src/`, then run one command.

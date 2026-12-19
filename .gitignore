@@ -1,2 +1,5 @@
 .build/
 generated/
+target/
+.DS_Store
+*.pkg
