@@ -2,14 +2,17 @@
 """
 One build for Swift and Rust.
 
-    ./build          regenerate glue if needed, compile both languages, link
-    ./build run      the same, then run the linked program
-    ./build watch    rebuild and rerun whenever a file under src/ changes
-    ./build clean    remove .build/ and generated/
+    ./build FOLDER          regenerate glue if needed, compile both languages, link
+    ./build run FOLDER      the same, then run the linked program
+    ./build watch FOLDER    rebuild and rerun whenever a file under src/ changes
+    ./build clean FOLDER    remove .build/ and generated/
+
+FOLDER is the project to build, such as examples/weather: a folder with a
+Cargo.toml and a src/ folder. Leave it out to build the folder you are in.
 
 Add --merged to build, run or watch for the build where the glue disappears:
 
-    ./build run --merged
+    ./build run examples/weather --merged
 
 One file, two languages (.rsw)
 -------------------------------
@@ -115,11 +118,19 @@ import time
 from collections import namedtuple
 from pathlib import Path
 
+COMMANDS = ("build", "run", "watch", "clean")
+
+
+def folders_named_on(command_line):
+    """Whatever is neither a command nor a switch names a project folder."""
+    return [argument for argument in command_line if argument not in COMMANDS and not argument.startswith("--")]
+
+
 # ---------------------------------------------------------------------------
-# The project is the folder this tool sits in, unless INTEROP_PROJECT names
-# another one. That lets one copy of the tool build several projects.
+# The project is the folder named on the command line, or else the folder the
+# tool is run from. The tool itself can sit anywhere.
 # ---------------------------------------------------------------------------
-PROJECT = Path(os.environ.get("INTEROP_PROJECT") or Path(__file__).resolve().parent).resolve()
+PROJECT = Path((folders_named_on(sys.argv[1:]) or ["."])[0]).resolve()
 SOURCES = PROJECT / "src"
 GENERATED = PROJECT / "generated"
 BUILD = PROJECT / ".build"
@@ -2528,8 +2539,8 @@ def clean():
 # ===========================================================================
 
 def relative(path):
-    """Paths are shown from the project root, and slices under the name of their .rsw file."""
-    return os.path.relpath(combined_file_behind(Path(path)) or path, PROJECT)
+    """Paths are shown from the folder the tool was run in, and slices under the name of their .rsw file."""
+    return os.path.relpath(combined_file_behind(Path(path)) or path, Path.cwd())
 
 
 def announce(stage, message):
@@ -2538,9 +2549,10 @@ def announce(stage, message):
 
 def main(arguments):
     merged = "--merged" in arguments
-    commands = [argument for argument in arguments if argument != "--merged"]
+    commands = [argument for argument in arguments if argument in COMMANDS]
     command = commands[0] if commands else "build"
     try:
+        stop_on_a_command_line_that_cannot_be_meant(arguments)
         if command == "build":
             build(merged)
         elif command == "run":
@@ -2550,14 +2562,31 @@ def main(arguments):
             watch(merged)
         elif command == "clean":
             clean()
-        else:
-            raise BuildError(f"Unknown command `{command}`. Use build, run, watch or clean.")
     except BuildError as error:
         announce("error", str(error))
         return 1
     except KeyboardInterrupt:
         return 130
     return 0
+
+
+def stop_on_a_command_line_that_cannot_be_meant(arguments):
+    """
+    A mistyped command reads as a folder name, so the check that catches it is
+    whether that folder is a project: one with a Cargo.toml and a src/ folder.
+    """
+    switches = [argument for argument in arguments if argument.startswith("--") and argument != "--merged"]
+    if switches:
+        raise BuildError(f"`{switches[0]}` is not a switch this tool has. The only one is --merged.")
+    if len([argument for argument in arguments if argument in COMMANDS]) > 1 or len(folders_named_on(arguments)) > 1:
+        raise BuildError("Give one command and one project folder, as in `./build run examples/weather`.")
+    if not (PROJECT / "Cargo.toml").is_file() or not SOURCES.is_dir():
+        where = "The folder you are in" if PROJECT == Path.cwd().resolve() else f"`{relative(PROJECT)}`"
+        raise BuildError(
+            f"{where} is not a project: a project has a Cargo.toml and a src/ folder. "
+            f"Name one after the command, as in `./build run examples/weather`. "
+            f"The commands are {', '.join(COMMANDS)}."
+        )
 
 
 if __name__ == "__main__":

@@ -17,7 +17,6 @@ left out of the table; the others still run.
 The numbers are nanoseconds per call, fastest of five rounds, on this machine.
 """
 
-import os
 import shutil
 import subprocess
 import sys
@@ -86,12 +85,14 @@ def compile_swift(folder, bindings, module_map, rust_library, program):
 
 
 def built_with_rsw(merged):
-    """The .rsw tool builds whichever project INTEROP_PROJECT names."""
+    """The .rsw tool builds the project folder it is given."""
     project = HERE / "rsw"
     shutil.copyfile(HARNESS, project / "src" / "Harness.swift")
-    environment = dict(os.environ, INTEROP_PROJECT=str(project))
-    arguments = ["build"] + (["--merged"] if merged else [])
-    run_in(project, [sys.executable, str(RSW_TOOL), *arguments], environment, called="./" + " ".join(arguments))
+    switches = ["--merged"] if merged else []
+    run_in(
+        project, [sys.executable, str(RSW_TOOL), "build", str(project), *switches],
+        called=" ".join(["./build", "comparison/rsw", *switches]),
+    )
     return project / ".build" / ("rsw_bench-merged" if merged else "rsw_bench")
 
 

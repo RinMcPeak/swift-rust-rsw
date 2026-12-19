@@ -1,21 +1,25 @@
 # swift-rust-rsw
 
 A test of building Swift and Rust as if they were one language: write both in
-one `.rsw` file under `src/`, then run one command.
+one `.rsw` file, then run one command.
 
-    ./build          regenerate glue if needed, compile both, link
-    ./build run      the same, then run the program
-    ./build watch    rebuild and rerun whenever a file under src/ changes
-    ./build clean    remove .build/ and generated/
+    ./build run examples/weather
 
-Add `--merged` to build, run or watch for the build where the glue disappears.
+The tool is `build` and `scanner/`. Everything under `examples/` is a project
+built with it, and yours can live anywhere:
+
+    ./build FOLDER          regenerate glue if needed, compile both, link
+    ./build run FOLDER      the same, then run the program
+    ./build watch FOLDER    rebuild and rerun whenever a file under src/ changes
+    ./build clean FOLDER    remove .build/ and generated/
+
+`FOLDER` is the project: a folder with a `Cargo.toml` and a `src/` folder. Leave
+it out to build the folder you are in. Add `--merged` to build, run or watch
+for the build where the glue disappears.
 
 Needs `swiftc` (Xcode or its command line tools), `cargo` and `python3`.
 The first build also compiles the tool's own scanner, which takes a minute or
 so and downloads its parsers from crates.io.
-
-The tool builds the folder it sits in. To build another project with the same
-copy, name that project's folder in `INTEROP_PROJECT`.
 
 ## A .rsw file
 
@@ -59,16 +63,13 @@ top-level Swift statements belong in `main.swift` or `main.rsw`.
 
     build               the build tool
     scanner/            the part of the tool that reads your sources, in Rust
-    Cargo.toml          Rust essentials (static library)
-    src/main.swift      program entry point, plain Swift
-    src/weather.rsw    a Swift enum and the Rust functions that take it
-    src/shapes.rsw     a shared struct, a Swift protocol, a Rust struct and functions
-    src/descent.rsw    Swift's compiler-made gradient driving Rust's parallel search
-    src/workspace.rsw  questions about a node graph: Apple's language model plus a Rust graph crate
-    src/later.rsw      slow work in Rust that Swift awaits, and gives up on
-    two-file-version/   the earlier form of the examples, as separate .swift and .rs files
-    extras/             a variant of the descent example that builds with Xcode's toolchain alone
+    examples/           one small project per idea; see examples/README.md
     comparison/         timing the same calls through this tool, BoltFFI and UniFFI
+
+A project keeps what the tool makes for it beside its own sources:
+
+    Cargo.toml          the Rust half's manifest
+    src/                .rsw files, and plain .swift and .rs files if you like
     generated/          the glue, rewritten when a signature changes
     .build/             slices, compiler output and the linked programs
 
@@ -172,7 +173,7 @@ object's methods.
     pub async fn square_slowly(value: i64, milliseconds: i64) -> i64 { ... }
 
 Swift then writes `await squareSlowly(12, milliseconds: 300)`, or starts
-several with `async let` and awaits them together, as `src/later.rsw` does.
+several with `async let` and awaits them together, as `examples/later` does.
 
 Swift drives the Rust future. Calling the function creates the future and runs
 nothing. Swift then polls it: the poll runs the Rust code until it finishes or
@@ -223,7 +224,7 @@ reads every signature from the syntax tree. A marker that sits where nothing
 can cross is reported with its file and line, as is anything the boundary
 cannot carry yet:
 
-    src/weather.rsw:17: `typical_celsius` has to be `pub` for the generated glue to call it
+    examples/weather/src/weather.rsw:17: `typical_celsius` has to be `pub` for the generated glue to call it
 
 All such problems are listed together, so one build shows everything there is
 to fix. `build` compiles the scanner when it is missing or its source has
@@ -244,14 +245,15 @@ natively. It is generated when you build, never edited, and kept in `generated/`
 
 ## Glue that disappears
 
-    ./build run --merged
+    ./build run examples/shapes --merged
 
 With `--merged`, swiftc and rustc both stop at LLVM bitcode, and rust-lld
 (shipped inside the Rust toolchain) optimizes the two as one program, inlines
 across the boundary and strips the shims that are no longer called. The build
 names rust-lld by its full path, because a Swift toolchain may carry an older
-lld of its own that cannot read the bitcode rustc writes. The result
-is `.build/interop_demo-merged`. Every build ends with a count of what is left:
+lld of its own that cannot read the bitcode rustc writes. The result is in the
+project's `.build/` folder, with `-merged` after its name. Every build ends
+with a count of what is left:
 
     [ glue] left in the binary: 0 shim functions, 0 calls to them
 
@@ -272,80 +274,6 @@ with no async code is built exactly as before.
 
 The two inlining limits at the top of `build` decide how large a Rust function
 may be and still be folded into its Swift caller.
-
-## Expected output
-
-    sunny: 24°C. Rust says: wear sunglasses (Sunny received from Swift)
-    rainy: 12°C. Rust says: bring an umbrella (Rainy received from Swift)
-    snowy: -6°C. Rust says: find your warmest boots (Snowy received from Swift)
-    Rust measured a circle covering 3.14 square metres. Large: false
-    Rust measured a rectangle covering 12.00 square metres. Large: true
-    Shared Size from Rust: 4.0 x 4.0, doubled: 8.0 x 8.0
-    Lowest point, Swift's gradient and Rust's threads: x = -1.3008, height = -3.5139
-
-followed by the answers of the workspace example below, and then
-
-    Swift asked Rust two slow questions and is free while they run.
-    Rust answered [144, 400] after 503 ms, the time of the slower question alone.
-    Swift gave up on a five-second question after 104 ms. Questions Rust dropped: 1
-
-where the numbers of milliseconds vary a little from run to run.
-
-## The workspace example
-
-`src/workspace.rsw` is the one where each language brings something the other
-cannot practically get.
-
-A small workspace is held as two structures: a tree of clusters that says where
-each node lives, and a directed graph of wires that says what feeds what. You
-ask about it in plain English.
-
-- Swift runs each question through Apple's on-device language model, which
-  reduces every word to its base form: "payments" becomes "payment", "built"
-  becomes "build". The model ships with macOS and is reachable only through
-  Apple's frameworks.
-- Rust recognises the question and answers it with the `petgraph` crate:
-  what a change reaches, what a node depends on, the shortest route between
-  two nodes, and a valid build order. That half is ordinary portable Rust; it
-  also builds and runs on Linux.
-
-The printed "Swift heard" lines come from Apple's model, so their exact wording
-can differ between macOS versions. The last question only works because of it:
-without the model, "built" never becomes "build" and Rust cannot tell what is
-being asked. The model is not always right. It hears "broke" in the first
-question as "brake", so the Rust half accepts that spelling as well.
-
-    Q: What broke after the login changed?
-       Rust answers: a change to login reaches cart, checkout, payment, receipt, profile, menu
-    Q: Which nodes come before payments?
-       Rust answers: payment depends on catalog, login, cart, checkout
-    Q: Where does the cart live?
-       Rust answers: App > Store > Purchase > cart
-    Q: How do I get from the catalog to receipts?
-       Rust answers: catalog -> cart -> checkout -> payment -> receipt
-    Q: In what order should everything be built?
-       Rust answers: catalog, login, cart, checkout, payment, receipt, profile, menu
-
-The first build downloads `petgraph` from crates.io.
-
-## The descent example
-
-`src/descent.rsw` finds the lowest point of `x⁴ − 3x² + x`, a curve with two
-dips. Swift marks the function `@differentiable`, so the compiler itself
-produces its exact derivative. Rust runs eight gradient descents at once on
-scoped threads, each asking Swift for the height and slope where it stands, and
-keeps the deepest result.
-
-This needs the `_Differentiation` module, which a toolchain from swift.org
-includes and Xcode's own does not. macOS does not carry the module's runtime
-library either, so after linking the build points the program at the
-toolchain's copy. The program then runs as it is, with no `DYLD_LIBRARY_PATH`
-to set; build again after switching Swift toolchains.
-
-`extras/descent-dual-numbers.rsw` is the
-same example without that requirement: the function is written generically and
-run on dual numbers, which carry a slope along with every value. Swap it into
-`src/` in place of `descent.rsw` to build with Xcode's toolchain alone.
 
 ## Limits of the prototype
 

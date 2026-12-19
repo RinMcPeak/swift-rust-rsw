@@ -1,0 +1,11 @@
+# Rust half of this example. The crate root (generated/lib.rs) is written by
+# the build tool, which lists every Rust source under src/ as a module, so
+# adding one never means editing this manifest.
+[package]
+name = "shapes-example"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+path = "generated/lib.rs"
+crate-type = ["staticlib"]
