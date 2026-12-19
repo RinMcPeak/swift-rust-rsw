@@ -125,6 +125,7 @@ LINKER_FOLDER = BUILD / "linker"
 SECTION_MARKER = re.compile(r"^---\s*(swift|rust|shared)\s*$")
 SLICE_SUFFIX = {"swift": ".swift", "rust": ".rs", "shared": ".shared"}
 SWIFT_BITCODE = BUILD / "merged" / "swift.o"
+SWIFT_AFTER_ITS_OWN_OPTIMIZER = BUILD / "merged" / "swift-optimized.bc"
 SIGNATURE_FILE = GENERATED / ".signature"
 
 # The scanner belongs to the tool, not to the project being built.
@@ -1924,7 +1925,15 @@ def compile_swift_and_link(merged):
 
 
 def compile_swift_to_bitcode():
-    """With -lto, the "object file" swiftc writes is LLVM bitcode, one for the whole module."""
+    """
+    With -lto, the "object file" swiftc writes is LLVM bitcode, one for the
+    whole module, optimized only as far as a linker is expected to carry on from.
+
+    At that stage an async function is still a coroutine, and the linker would
+    be the one to split it into ordinary functions. rust-lld cannot: LLVM
+    changed how an unsplit coroutine is written down after the version inside
+    swiftc. A module that has any is therefore compiled the second way below.
+    """
     announce("swift", f"swiftc to LLVM bitcode -> {relative(SWIFT_BITCODE)}")
     SWIFT_BITCODE.parent.mkdir(parents=True, exist_ok=True)
     run_tool([
@@ -1933,6 +1942,64 @@ def compile_swift_to_bitcode():
         "-module-name", "Program",
         "-c", "-o", str(SWIFT_BITCODE),
     ])
+    if holds_unsplit_coroutines(SWIFT_BITCODE.read_bytes()):
+        compile_swift_with_its_coroutines_split()
+
+
+def holds_unsplit_coroutines(bitcode):
+    """A coroutine is described with llvm.coro.* intrinsics, whose names sit in the bitcode as plain text."""
+    return b"llvm.coro." in bitcode
+
+
+def compile_swift_with_its_coroutines_split():
+    """
+    swiftc's own optimizer splits every coroutine, so the module is taken after
+    it has run: -emit-bc writes the module out at the point where machine code
+    would otherwise be produced.
+
+    Bitcode written that way lacks the summary of its functions that lets the
+    linker inline across modules. The clang that ships beside swiftc reads the
+    module and writes it back with one, changing nothing else (-O0). From
+    there the merge goes on as usual, and Rust is still inlined into Swift.
+    """
+    announce("swift", "async code present: Swift splits its own coroutines, then joins the merge")
+    run_tool([
+        tool_named("swiftc"), *swift_inputs(),
+        "-O", "-whole-module-optimization",
+        "-module-name", "Program",
+        "-emit-bc", "-o", str(SWIFT_AFTER_ITS_OWN_OPTIMIZER),
+    ])
+    run_tool([
+        str(clang_beside_swiftc()), "-x", "ir", str(SWIFT_AFTER_ITS_OWN_OPTIMIZER),
+        *target_named_by_swiftc(),
+        "-O0", "-flto=thin", "-c", "-o", str(SWIFT_BITCODE),
+    ])
+
+
+def clang_beside_swiftc():
+    """
+    The clang of the Swift toolchain in use. Its LLVM is the one swiftc wrote
+    the bitcode with, which a clang from elsewhere might be too old to read.
+    """
+    resources = swift_target_information().get("paths", {}).get("runtimeResourcePath")
+    beside = Path(resources).parent.parent / "bin" / "clang" if resources else None
+    if beside and beside.exists():
+        return beside
+    raise BuildError(
+        "the merged build needs the clang that ships with the Swift toolchain to prepare async "
+        f"code, and found none{f' at {beside}' if beside else ''}. The ordinary build does not need it."
+    )
+
+
+def target_named_by_swiftc():
+    """Tells clang to keep the target the module was compiled for, rather than substitute its own default."""
+    triple = swift_target_information().get("target", {}).get("triple")
+    return ["-target", triple] if triple else []
+
+
+def swift_target_information():
+    """What swiftc reports about the toolchain it belongs to and the target it compiles for."""
+    return json.loads(output_of([tool_named("swiftc"), "-print-target-info"]) or "{}")
 
 
 def link_first_bitcode_that_works(candidates):
@@ -1957,8 +2024,16 @@ def link_first_bitcode_that_works(candidates):
             announce("link", description)
             return
         announce("link", f"rust-lld rejected the bitcode with {description}")
-    sys.stderr.write(result.stderr)
+    sys.stderr.write(without_stack_frames(result.stderr))
     raise BuildError("the merged link failed; see the linker's output above.")
+
+
+def without_stack_frames(linker_output):
+    """When LLVM aborts it prints its own call stack, hundreds of long lines that say nothing about the cause."""
+    lines = linker_output.splitlines(keepends=True)
+    frames = [line for line in lines if re.match(r"\s*#\d+ 0x", line)]
+    kept = [line for line in lines if line not in frames]
+    return "".join(kept) + (f"({len(frames)} lines of the linker's own call stack left out)\n" if frames else "")
 
 
 def linker_arguments():

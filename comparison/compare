@@ -62,14 +62,14 @@ def tool_named(name):
     return found
 
 
-def run_in(folder, command, environment=None):
+def run_in(folder, command, environment=None, called=None):
     """Runs a build step quietly, and shows its output only if it fails."""
     result = subprocess.run(
         command, cwd=folder, env=environment,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
     if result.returncode != 0:
-        raise CannotBuild(f"`{Path(command[0]).name}` failed:\n{result.stdout.rstrip()}")
+        raise CannotBuild(f"`{called or Path(command[0]).name}` failed:\n{result.stdout.rstrip()}")
 
 
 def compile_swift(folder, bindings, module_map, rust_library, program):
@@ -89,7 +89,8 @@ def built_with_rsw(merged):
     project = HERE / "rsw"
     shutil.copyfile(HARNESS, project / "src" / "Harness.swift")
     environment = dict(os.environ, INTEROP_PROJECT=str(project))
-    run_in(project, [sys.executable, str(RSW_TOOL), "build"] + (["--merged"] if merged else []), environment)
+    arguments = ["build"] + (["--merged"] if merged else [])
+    run_in(project, [sys.executable, str(RSW_TOOL), *arguments], environment, called="./" + " ".join(arguments))
     return project / ".build" / ("rsw_bench-merged" if merged else "rsw_bench")
 
 

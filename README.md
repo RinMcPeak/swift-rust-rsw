@@ -235,6 +235,15 @@ inside Swift's bitcode to the inline probes rustc itself uses, so Swift
 functions keep probing the stack. If that rewrite is ever rejected, the build
 says so and falls back to removing the probes.
 
+An `async` Swift function is a coroutine until the optimizer splits it into
+ordinary functions, and swiftc leaves that step to the linker. rust-lld cannot
+do it for Swift, because LLVM changed how an unsplit coroutine is written down
+after the version inside swiftc. So when the Swift bitcode contains async code,
+the build has swiftc run its whole optimizer first, which splits the
+coroutines, and has the clang beside swiftc add the summary the linker needs to
+inline across modules. Rust is still inlined into Swift after that. A project
+with no async code is built exactly as before.
+
 The two inlining limits at the top of `build` decide how large a Rust function
 may be and still be folded into its Swift caller.
 
@@ -265,8 +274,8 @@ each node lives, and a directed graph of wires that says what feeds what. You
 ask about it in plain English.
 
 - Swift runs each question through Apple's on-device language model, which
-  reduces every word to its base form: "broke" becomes "break", "payments"
-  becomes "payment". The model ships with macOS and is reachable only through
+  reduces every word to its base form: "payments" becomes "payment", "built"
+  becomes "build". The model ships with macOS and is reachable only through
   Apple's frameworks.
 - Rust recognises the question and answers it with the `petgraph` crate:
   what a change reaches, what a node depends on, the shortest route between
@@ -274,9 +283,10 @@ ask about it in plain English.
   also builds and runs on Linux.
 
 The printed "Swift heard" lines come from Apple's model, so their exact wording
-can differ between macOS versions. The first question only works because of
-it: without the model, "broke" never becomes "break" and Rust cannot tell what
-is being asked.
+can differ between macOS versions. The last question only works because of it:
+without the model, "built" never becomes "build" and Rust cannot tell what is
+being asked. The model is not always right. It hears "broke" in the first
+question as "brake", so the Rust half accepts that spelling as well.
 
     Q: What broke after the login changed?
        Rust answers: a change to login reaches cart, checkout, payment, receipt, profile, menu

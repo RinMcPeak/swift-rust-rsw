@@ -1,9 +1,9 @@
 // Workspace: asking questions of a graph of nodes, in plain English.
 //
 //   swift   Apple's on-device language model reduces each word to its base
-//           form, so "broke", "breaks" and "breaking" all arrive as "break".
+//           form, so "payments" arrives as "payment" and "built" as "build".
 //           That model ships with macOS and is reachable only through Apple's
-//           frameworks.
+//           frameworks. It is not always right: it hears "broke" as "brake".
 //   rust    The workspace is two structures: a tree of clusters that says where
 //           each node lives, and a directed graph of wires that says what feeds
 //           what. The petgraph crate supplies the graph algorithms, and this
@@ -205,6 +205,10 @@ enum Question {
     NotUnderstood,
 }
 
+/*
+ Apple's model reduces "broke" to "brake" rather than "break", so that spelling
+ counts as the same question.
+*/
 fn question_in(words: &[&str], workspace: &Workspace) -> Question {
     let asks = |about: &str| words.iter().any(|word| word.starts_with(about));
     let nodes: Vec<NodeIndex> = words
@@ -214,7 +218,7 @@ fn question_in(words: &[&str], workspace: &Workspace) -> Question {
 
     match nodes[..] {
         [from, to] if asks("from") => Question::RouteBetween(from, to),
-        [node] if asks("break") || asks("affect") => Question::WhatBreaksAfter(node),
+        [node] if asks("break") || asks("brake") || asks("affect") => Question::WhatBreaksAfter(node),
         [node] if asks("before") || asks("depend") => Question::WhatComesBefore(node),
         [node] if asks("where") || asks("live") => Question::WhereLives(node),
         [] if asks("order") || asks("build") => Question::BuildOrder,
