@@ -1,0 +1,11 @@
+[package]
+name = "bolt_bench"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["staticlib"]
+
+# Kept at the same version as the boltffi command-line tool that generates the bindings.
+[dependencies]
+boltffi = "=0.32.1"

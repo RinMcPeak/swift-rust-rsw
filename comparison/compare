@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""
+Times the same five calls through four ways of joining Swift and Rust.
+
+    ./compare
+
+    rsw           the .rsw tool's ordinary build
+    rsw merged    the .rsw tool's build where the glue is optimized away
+    BoltFFI       github.com/boltffi/boltffi
+    UniFFI        github.com/mozilla/uniffi-rs
+
+Each variant is its own small project in a folder here. They share the Rust
+function bodies and the timing code in Harness.swift, and differ only in how
+the two languages are bridged. A variant that cannot be built is reported and
+left out of the table; the others still run.
+
+The numbers are nanoseconds per call, fastest of five rounds, on this machine.
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+RSW_TOOL = HERE.parent / "build"
+HARNESS = HERE / "Harness.swift"
+
+BENCHMARKS = [
+    ("add", "two integers in, one out"),
+    ("struct", "two small structs in, a number out"),
+    ("text_in", "a string in, a number out"),
+    ("text_in_out", "a string in, a new string out"),
+    ("callback", "Rust calling back into Swift"),
+]
+
+
+class CannotBuild(Exception):
+    pass
+
+
+# ===========================================================================
+# Building each variant
+# ===========================================================================
+
+def tool_named(name):
+    """Finds a tool on PATH, or in ~/.cargo/bin where cargo installs its own."""
+    found = shutil.which(name) or shutil.which(name, path=str(Path.home() / ".cargo" / "bin"))
+    if not found:
+        raise CannotBuild(f"`{name}` was not found")
+    return found
+
+
+def run_in(folder, command, environment=None):
+    """Runs a build step quietly, and shows its output only if it fails."""
+    result = subprocess.run(
+        command, cwd=folder, env=environment,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    if result.returncode != 0:
+        raise CannotBuild(f"`{Path(command[0]).name}` failed:\n{result.stdout.rstrip()}")
+
+
+def compile_swift(folder, bindings, module_map, rust_library, program):
+    """Compiles a variant's main.swift with its generated bindings and links the Rust library."""
+    program.parent.mkdir(exist_ok=True)
+    run_in(folder, [
+        tool_named("swiftc"), "-O",
+        "main.swift", str(HARNESS), str(bindings),
+        "-Xcc", f"-fmodule-map-file={module_map}",
+        str(rust_library),
+        "-o", str(program),
+    ])
+
+
+def built_with_rsw(merged):
+    """The .rsw tool builds whichever project INTEROP_PROJECT names."""
+    project = HERE / "rsw"
+    shutil.copyfile(HARNESS, project / "src" / "Harness.swift")
+    environment = dict(os.environ, INTEROP_PROJECT=str(project))
+    run_in(project, [sys.executable, str(RSW_TOOL), "build"] + (["--merged"] if merged else []), environment)
+    return project / ".build" / ("rsw_bench-merged" if merged else "rsw_bench")
+
+
+def built_with_boltffi():
+    project = HERE / "boltffi"
+    try:
+        generator = tool_named("boltffi")
+    except CannotBuild:
+        raise CannotBuild("the boltffi tool is missing; install it with\n    cargo install boltffi_cli --version 0.32.1 --locked")
+    run_in(project, [tool_named("cargo"), "build", "--release", "--quiet"])
+    run_in(project, [generator, "generate", "swift"])
+    program = project / ".build" / "bolt_bench"
+    compile_swift(
+        project,
+        bindings=project / "dist" / "apple" / "Sources" / "BoltBenchBoltFFI.swift",
+        module_map=project / "module.modulemap",
+        rust_library=project / "target" / "release" / "libbolt_bench.a",
+        program=program,
+    )
+    return program
+
+
+def built_with_uniffi():
+    project = HERE / "uniffi"
+    library = project / "target" / "release" / "libuni_bench.a"
+    run_in(project, [tool_named("cargo"), "build", "--release", "--quiet"])
+    run_in(project, [
+        str(project / "target" / "release" / "uniffi-bindgen"), "generate",
+        "--library", str(library), "--language", "swift", "--out-dir", "generated",
+    ])
+    program = project / ".build" / "uni_bench"
+    compile_swift(
+        project,
+        bindings=project / "generated" / "uni_bench.swift",
+        module_map=project / "generated" / "uni_benchFFI.modulemap",
+        rust_library=library,
+        program=program,
+    )
+    return program
+
+
+VARIANTS = [
+    ("rsw", lambda: built_with_rsw(merged=False)),
+    ("rsw merged", lambda: built_with_rsw(merged=True)),
+    ("BoltFFI", built_with_boltffi),
+    ("UniFFI", built_with_uniffi),
+]
+
+
+# ===========================================================================
+# Running and reading the results
+# ===========================================================================
+
+def results_of(program):
+    """Maps each benchmark name to (nanoseconds per call, checksum), from the program's RESULT lines."""
+    output = subprocess.run([str(program)], capture_output=True, text=True)
+    if output.returncode != 0:
+        raise CannotBuild(f"the program stopped with an error:\n{output.stderr.rstrip()}")
+    results = {}
+    for line in output.stdout.splitlines():
+        if line.startswith("RESULT "):
+            _, name, nanoseconds, checksum = line.split()
+            results[name] = (float(nanoseconds), checksum)
+    return results
+
+
+def measured_variants():
+    measured = {}
+    for label, build in VARIANTS:
+        print(f"building and timing {label} ...", flush=True)
+        try:
+            measured[label] = results_of(build())
+        except CannotBuild as problem:
+            print(f"  left out: {problem}\n", flush=True)
+    return measured
+
+
+# ===========================================================================
+# Reporting
+# ===========================================================================
+
+def print_table(measured):
+    labels = list(measured)
+    width = max(12, *(len(label) + 2 for label in labels))
+    print()
+    print("nanoseconds per call".ljust(36) + "".join(label.rjust(width) for label in labels))
+    for name, description in BENCHMARKS:
+        cells = "".join(cell_for(measured[label].get(name)).rjust(width) for label in labels)
+        print(f"{description.ljust(36)}{cells}")
+    print()
+    report_disagreements(measured)
+
+
+def cell_for(result):
+    if result is None:
+        return "-"
+    nanoseconds, _ = result
+    return "under 0.1" if nanoseconds < 0.1 else f"{nanoseconds:.1f}"
+
+
+def report_disagreements(measured):
+    """Every variant runs the same functions, so their checksums should be identical."""
+    for name, _ in BENCHMARKS:
+        checksums = {label: results[name][1] for label, results in measured.items() if name in results}
+        if len(set(checksums.values())) > 1:
+            print(f"warning: the variants disagree on the answer for `{name}`: {checksums}")
+
+
+def main():
+    measured = measured_variants()
+    if not measured:
+        print("No variant could be built.")
+        return 1
+    print_table(measured)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

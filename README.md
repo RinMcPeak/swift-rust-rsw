@@ -1,7 +1,7 @@
 # swift-rust-interop
 
 A test of building Swift and Rust as if they were one language: write both in
-one `.swrs` file under `src/`, then run one command.
+one `.rsw` file under `src/`, then run one command.
 
     ./build          regenerate glue if needed, compile both, link
     ./build run      the same, then run the program
@@ -12,7 +12,10 @@ Add `--merged` to build, run or watch for the build where the glue disappears.
 
 Needs `swiftc` (Xcode or its command line tools), `cargo` and `python3`.
 
-## A .swrs file
+The tool builds the folder it sits in. To build another project with the same
+copy, name that project's folder in `INTEROP_PROJECT`.
+
+## A .rsw file
 
 A line that is exactly `--- swift`, `--- rust` or `--- shared` starts a section.
 Sections may alternate as often as you like; only blank lines and `//` comments
@@ -44,23 +47,24 @@ may come before the first one.
 
 Swift code elsewhere then calls `typicalCelsius(.rainy)` and uses `Size` directly.
 
-Each `.swrs` file is split into one slice per language under `.build/slices/`.
+Each `.rsw` file is split into one slice per language under `.build/slices/`.
 A slice keeps its own language's lines on their original line numbers, so
 compiler errors from both swiftc and cargo point at the right line of the
-`.swrs` file. Plain `.swift` and `.rs` files under `src/` work alongside;
-top-level Swift statements belong in `main.swift` or `main.swrs`.
+`.rsw` file. Plain `.swift` and `.rs` files under `src/` work alongside;
+top-level Swift statements belong in `main.swift` or `main.rsw`.
 
 ## Layout
 
     build               the build tool
     Cargo.toml          Rust essentials (static library)
     src/main.swift      program entry point, plain Swift
-    src/weather.swrs    a Swift enum and the Rust functions that take it
-    src/shapes.swrs     a shared struct, a Swift protocol, a Rust struct and functions
-    src/descent.swrs    Swift's compiler-made gradient driving Rust's parallel search
-    src/workspace.swrs  questions about a node graph: Apple's language model plus a Rust graph crate
+    src/weather.rsw    a Swift enum and the Rust functions that take it
+    src/shapes.rsw     a shared struct, a Swift protocol, a Rust struct and functions
+    src/descent.rsw    Swift's compiler-made gradient driving Rust's parallel search
+    src/workspace.rsw  questions about a node graph: Apple's language model plus a Rust graph crate
     two-file-version/   the earlier form of the examples, as separate .swift and .rs files
     extras/             a variant of the descent example that builds with Xcode's toolchain alone
+    comparison/         timing the same calls through this tool, BoltFFI and UniFFI
     generated/          the glue, rewritten when a signature changes
     .build/             slices, compiler output and the linked programs
 
@@ -130,7 +134,7 @@ may be and still be folded into its Swift caller.
 
 ## The workspace example
 
-`src/workspace.swrs` is the one where each language brings something the other
+`src/workspace.rsw` is the one where each language brings something the other
 cannot practically get.
 
 A small workspace is held as two structures: a tree of clusters that says where
@@ -166,7 +170,7 @@ The first build downloads `petgraph` from crates.io.
 
 ## The descent example
 
-`src/descent.swrs` finds the lowest point of `x⁴ − 3x² + x`, a curve with two
+`src/descent.rsw` finds the lowest point of `x⁴ − 3x² + x`, a curve with two
 dips. Swift marks the function `@differentiable`, so the compiler itself
 produces its exact derivative. Rust runs eight gradient descents at once on
 scoped threads, each asking Swift for the height and slope where it stands, and
@@ -178,10 +182,10 @@ library either, so after linking the build points the program at the
 toolchain's copy. The program then runs as it is, with no `DYLD_LIBRARY_PATH`
 to set; build again after switching Swift toolchains.
 
-`extras/descent-dual-numbers.swrs` is the
+`extras/descent-dual-numbers.rsw` is the
 same example without that requirement: the function is written generically and
 run on dual numbers, which carry a slope along with every value. Swap it into
-`src/` in place of `descent.swrs` to build with Xcode's toolchain alone.
+`src/` in place of `descent.rsw` to build with Xcode's toolchain alone.
 
 ## Limits of the prototype
 
@@ -195,4 +199,4 @@ Signatures are read with regular expressions, not a real parser.
   tolerates this; one without mutable state does. Protocols with Self or
   associated-type requirements (Hashable, Equatable) cannot be mirrored this way.
 - Swift starts every call; Rust reaches Swift only through protocol methods.
-- Editors do not know `.swrs`, so there is no highlighting or completion yet.
+- Editors do not know `.rsw`, so there is no highlighting or completion yet.

@@ -1,0 +1,51 @@
+// The benchmark workload, as bridged by the .rsw tool. The Rust functions are
+// the same as in the boltffi and uniffi folders.
+
+--- shared
+
+struct Point {
+    x: f64
+    y: f64
+}
+
+--- swift
+
+// @interop
+protocol Sampler {
+    func sample(at index: Int32) -> Double
+}
+
+struct Ramp: Sampler {
+    func sample(at index: Int32) -> Double {
+        return Double(index) * 0.5
+    }
+}
+
+--- rust
+
+use crate::{Point, Sampler};
+
+// @interop
+pub fn add(a: i32, b: i32) -> i32 {
+    a.wrapping_add(b)
+}
+
+// @interop
+pub fn distance(a: Point, b: Point) -> f64 {
+    ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt()
+}
+
+// @interop
+pub fn text_length(text: &str) -> i32 {
+    text.len() as i32
+}
+
+// @interop
+pub fn greet(name: &str) -> String {
+    format!("Hello, {}!", name)
+}
+
+// @interop
+pub fn sum_of(source: &dyn Sampler, count: i32) -> f64 {
+    (0..count).map(|index| source.sample(index)).sum()
+}

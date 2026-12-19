@@ -1,7 +1,7 @@
 /*
  Entry point of the linked program, as a plain Swift file.
 
- Everything it uses is declared in the .swrs files beside it: the Swift half of
+ Everything it uses is declared in the .rsw files beside it: the Swift half of
  each is visible here directly, the Rust half arrives through the generated glue.
 */
 

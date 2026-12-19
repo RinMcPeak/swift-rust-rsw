@@ -1,0 +1,4 @@
+module BoltBenchFFI {
+    header "dist/apple/Sources/boltffi.h"
+    export *
+}

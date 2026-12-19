@@ -11,9 +11,9 @@ Add --merged to build, run or watch for the build where the glue disappears:
 
     ./build run --merged
 
-One file, two languages (.swrs)
+One file, two languages (.rsw)
 -------------------------------
-A .swrs file under src/ holds Swift and Rust together. A line that is exactly
+A .rsw file under src/ holds Swift and Rust together. A line that is exactly
 `--- swift`, `--- rust` or `--- shared` starts a section, and sections may
 alternate as often as you like. Only blank lines and // comments may come
 before the first marker.
@@ -31,10 +31,10 @@ before the first marker.
 A shared section declares plain data once. Both languages get a struct of that
 name with one and the same layout, so it crosses in either direction as it is.
 
-Before compiling, each .swrs file is split into one slice per language under
+Before compiling, each .rsw file is split into one slice per language under
 .build/slices/. A slice keeps every line of its own language on its
 original line number and leaves the other language's lines blank, so compiler
-errors point at the right line of the .swrs file. Plain .swift and .rs files
+errors point at the right line of the .rsw file. Plain .swift and .rs files
 under src/ still work alongside.
 
 How the two languages meet
@@ -95,7 +95,11 @@ import time
 from collections import namedtuple
 from pathlib import Path
 
-PROJECT = Path(__file__).resolve().parent
+# ---------------------------------------------------------------------------
+# The project is the folder this tool sits in, unless INTEROP_PROJECT names
+# another one. That lets one copy of the tool build several projects.
+# ---------------------------------------------------------------------------
+PROJECT = Path(os.environ.get("INTEROP_PROJECT") or Path(__file__).resolve().parent).resolve()
 SOURCES = PROJECT / "src"
 GENERATED = PROJECT / "generated"
 BUILD = PROJECT / ".build"
@@ -153,7 +157,7 @@ RUST_NAME_OF_SWIFT_TYPE = {swift: rust for rust, (_, swift) in SCALARS.items()}
 # ===========================================================================
 
 def combined_files():
-    return sorted(SOURCES.rglob("*.swrs"))
+    return sorted(SOURCES.rglob("*.rsw"))
 
 
 def swift_files():
@@ -169,13 +173,13 @@ def shared_files():
 
 
 # ===========================================================================
-# Splitting .swrs files into one slice per language
+# Splitting .rsw files into one slice per language
 # ===========================================================================
 
 def slice_combined_files():
     """
     Slices are rewritten only when their text changes, so an untouched language
-    is not recompiled, and slices whose .swrs file is gone are removed.
+    is not recompiled, and slices whose .rsw file is gone are removed.
     """
     wanted = {}
     for combined_file in combined_files():
@@ -228,7 +232,7 @@ def slice_path(combined_file, language):
 def slice_text(combined_file, language, lines):
     """
     Swift is told where its lines really live, so its diagnostics name the
-    .swrs file directly. The directive takes the place of line 1, which is
+    .rsw file directly. The directive takes the place of line 1, which is
     never Swift code (it is a comment, a blank or a marker), so every later
     line keeps its number. Rust has no such directive; its slice keeps the
     line numbers and the file name is restored in cargo's output instead.
@@ -246,16 +250,16 @@ def write_if_changed(file, text):
 
 
 def combined_file_behind(slice_file):
-    """The .swrs file a slice was cut from, or None for a plain source file."""
+    """The .rsw file a slice was cut from, or None for a plain source file."""
     if SLICES not in slice_file.parents:
         return None
-    return SOURCES / slice_file.relative_to(SLICES).with_suffix(".swrs")
+    return SOURCES / slice_file.relative_to(SLICES).with_suffix(".rsw")
 
 
 def naming_combined_files(compiler_output):
-    """Rewrites paths of Rust slices in cargo's output to the .swrs files they came from."""
+    """Rewrites paths of Rust slices in cargo's output to the .rsw files they came from."""
     slice_reference = re.compile(r"[\w./-]*" + re.escape(relative(SLICES)) + r"/([\w./-]+?)\.rs\b")
-    return slice_reference.sub(lambda found: f"src/{found.group(1)}.swrs", compiler_output)
+    return slice_reference.sub(lambda found: f"src/{found.group(1)}.rsw", compiler_output)
 
 
 def read_boundary():
@@ -1158,7 +1162,7 @@ def compile_rust(merged):
 
 
 def run_cargo(command, environment):
-    """cargo's diagnostics are captured so slice paths can be turned back into .swrs paths."""
+    """cargo's diagnostics are captured so slice paths can be turned back into .rsw paths."""
     colour = ["--color", "always"] if sys.stderr.isatty() else []
     result = subprocess.run(
         command + colour, cwd=PROJECT, env=environment, stderr=subprocess.PIPE, text=True
@@ -1200,7 +1204,7 @@ def compile_swift_and_link(merged):
         run_tool([
             tool_named("swiftc"), *swift_inputs(), *rust_library_arguments(merged),
             *room_for_longer_library_paths(),
-            "-o", str(program_path(merged)),
+            "-O", "-o", str(program_path(merged)),
         ])
 
 
@@ -1610,7 +1614,7 @@ def clean():
 # ===========================================================================
 
 def relative(path):
-    """Paths are shown from the project root, and slices under the name of their .swrs file."""
+    """Paths are shown from the project root, and slices under the name of their .rsw file."""
     return os.path.relpath(combined_file_behind(Path(path)) or path, PROJECT)
 
 
